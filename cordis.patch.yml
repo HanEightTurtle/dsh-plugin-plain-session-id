@@ -1,0 +1,9 @@
+- insert:
+    - id: plain-session-id
+      name: dsh-plugin-plain-session-id
+      config:
+        prefixes:
+          - session-
+          - session_
+          - sess-
+          - sess_

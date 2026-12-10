@@ -1,0 +1,6 @@
+{
+  "meta": {
+    "title": "会话 ID 去前缀",
+    "description": "发送给模型提供方的会话 ID 去掉 DSH 的 session- 前缀，使会话亲和请求头和正文 prompt_cache_key 都使用裸 ID。对所有提供方生效，下一次请求起应用。"
+  }
+}

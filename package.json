@@ -1,0 +1,33 @@
+{
+  "name": "dsh-plugin-plain-session-id",
+  "version": "0.1.0",
+  "private": true,
+  "type": "module",
+  "description": "Removes DSH's session- prefix from the session id sent to model providers, so session-affinity headers and the body prompt_cache_key carry the bare id.",
+  "repository": {
+    "type": "git",
+    "url": "git+https://github.com/HanEightTurtle/dsh-plugin-plain-session-id.git"
+  },
+  "homepage": "https://github.com/HanEightTurtle/dsh-plugin-plain-session-id#readme",
+  "bugs": "https://github.com/HanEightTurtle/dsh-plugin-plain-session-id/issues",
+  "exports": {
+    ".": "./index.js",
+    "./locale/*.json": "./locale/*.json",
+    "./icon": "./icon.svg"
+  },
+  "files": [
+    "index.js",
+    "cordis.patch.yml",
+    "locale/*.json",
+    "README.md",
+    "icon.svg"
+  ],
+  "scripts": {
+    "test": "node --test test/*.mjs"
+  },
+  "dsh": {
+    "bundle": {
+      "patch": "./cordis.patch.yml"
+    }
+  }
+}

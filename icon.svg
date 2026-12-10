@@ -1,0 +1,10 @@
+<svg xmlns="http://www.w3.org/2000/svg" width="36" height="36" viewBox="0 0 36 36">
+  <defs>
+    <mask id="plain-session-id-hole">
+      <rect x="11" y="11" width="19" height="14" rx="3.5" fill="#fff"/>
+      <circle cx="15.5" cy="18" r="1.9" fill="#000"/>
+    </mask>
+  </defs>
+  <rect x="11" y="11" width="19" height="14" rx="3.5" fill="#3b6ea5" mask="url(#plain-session-id-hole)"/>
+  <rect x="4.5" y="13.5" width="3" height="9" rx="1.5" fill="#9db8d2"/>
+</svg>
