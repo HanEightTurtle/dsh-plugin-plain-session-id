@@ -1,12 +1,21 @@
 import { test } from 'node:test'
 import assert from 'node:assert/strict'
-import { apply, resolvePrefixes, rewriteOptions, stripPrefix } from '../index.js'
+import {
+  apply,
+  resolvePrefixes,
+  resolveShareSeededRoot,
+  rewriteOptions,
+  rootSessionId,
+  seededRootFor,
+  stripPrefix,
+} from '../index.js'
 
-function fakeContext(llm) {
+function fakeContext(llm, sessions) {
   const handlers = new Map()
   let cleanup
   const ctx = {
     llm,
+    sessions,
     effect(fn) {
       cleanup = fn()
     },
@@ -50,6 +59,24 @@ function makeAdapter(calls) {
       calls.push(options)
       return []
     },
+  }
+}
+
+function header(id, extra = {}) {
+  return { version: 4, id, createdAt: 0, isSeeded: false, ...extra }
+}
+
+function seededHeader(id, parentSession) {
+  return header(id, { isSeeded: true, origin: 'subagent', parentSession })
+}
+
+/** A minimal session store: `ctx.sessions` is only read with `get(id)`. */
+function sessionStore(entries) {
+  const map = new Map()
+  for (const [id, value] of entries) map.set(id, { header: value })
+  return {
+    get: (id) => map.get(id),
+    list: () => [...map.values()],
   }
 }
 
@@ -151,4 +178,196 @@ test('dispose restores the original adapter methods', () => {
   assert.equal(adapter.prepareCall, prepareCall)
   adapter.stream({ sessionId: 'session-abc' })
   assert.equal(calls[0].sessionId, 'session-abc')
+})
+
+test('share-seeded-root defaults on and only a literal false disables it', () => {
+  assert.equal(resolveShareSeededRoot(undefined), true)
+  assert.equal(resolveShareSeededRoot(null), true)
+  assert.equal(resolveShareSeededRoot({}), true)
+  assert.equal(resolveShareSeededRoot({ prefixes: [] }), true)
+  assert.equal(resolveShareSeededRoot({ 'share-seeded-root': true }), true)
+  assert.equal(resolveShareSeededRoot({ 'share-seeded-root': 'false' }), true)
+  assert.equal(resolveShareSeededRoot({ 'share-seeded-root': false }), false)
+})
+
+test('share-seeded-root off keeps a seeded child on its own prefix-stripped id', () => {
+  const calls = []
+  const adapter = makeAdapter(calls)
+  const sessions = sessionStore([
+    ['session-child', seededHeader('session-child', 'session-root')],
+    ['session-root', header('session-root')],
+  ])
+  apply(fakeContext(fakeLlm(adapter), sessions), { 'share-seeded-root': false })
+
+  adapter.stream({ sessionId: 'session-child' })
+  assert.equal(calls[0].sessionId, 'child')
+})
+
+test('share-seeded-root on uses the root for a single-level seeded child', async () => {
+  const calls = []
+  const adapter = makeAdapter(calls)
+  const sessions = sessionStore([
+    ['session-child', seededHeader('session-child', 'session-root')],
+    ['session-root', header('session-root')],
+  ])
+  apply(fakeContext(fakeLlm(adapter), sessions), { 'share-seeded-root': true })
+
+  const prepared = await adapter.prepareCall('cpa', 'deepseek-flash')
+  const original = { sessionId: 'session-child', model: 'm' }
+  prepared.stream(original)
+
+  assert.equal(calls[0].sessionId, 'root')
+  assert.equal(calls[0].model, 'm')
+  assert.equal(original.sessionId, 'session-child')
+})
+
+test('share-seeded-root on walks a multi-level chain to the topmost root', () => {
+  const calls = []
+  const adapter = makeAdapter(calls)
+  const sessions = sessionStore([
+    ['session-leaf', seededHeader('session-leaf', 'session-mid')],
+    ['session-mid', seededHeader('session-mid', 'session-top')],
+    ['session-top', header('session-top')],
+  ])
+  apply(fakeContext(fakeLlm(adapter), sessions), { 'share-seeded-root': true })
+
+  adapter.stream({ sessionId: 'session-leaf' })
+  assert.equal(calls[0].sessionId, 'top')
+})
+
+test('share-seeded-root on uses the direct parent when it is not itself seeded', () => {
+  const calls = []
+  const adapter = makeAdapter(calls)
+  const sessions = sessionStore([
+    ['session-leaf', seededHeader('session-leaf', 'session-parent')],
+    ['session-parent', header('session-parent', { isSeeded: false, origin: 'subagent', parentSession: 'session-top' })],
+    ['session-top', header('session-top')],
+  ])
+  apply(fakeContext(fakeLlm(adapter), sessions), { 'share-seeded-root': true })
+
+  adapter.stream({ sessionId: 'session-leaf' })
+  assert.equal(calls[0].sessionId, 'parent')
+})
+
+test('share-seeded-root on leaves a non-seeded subagent on its own id', () => {
+  const calls = []
+  const adapter = makeAdapter(calls)
+  const sessions = sessionStore([
+    ['session-child', header('session-child', { isSeeded: false, origin: 'subagent', parentSession: 'session-root' })],
+    ['session-root', header('session-root')],
+  ])
+  apply(fakeContext(fakeLlm(adapter), sessions), { 'share-seeded-root': true })
+
+  adapter.stream({ sessionId: 'session-child' })
+  assert.equal(calls[0].sessionId, 'child')
+})
+
+test('share-seeded-root on leaves a root session on its own id', () => {
+  const calls = []
+  const adapter = makeAdapter(calls)
+  const sessions = sessionStore([['session-root', header('session-root')]])
+  apply(fakeContext(fakeLlm(adapter), sessions), { 'share-seeded-root': true })
+
+  adapter.stream({ sessionId: 'session-root' })
+  assert.equal(calls[0].sessionId, 'root')
+})
+
+test('share-seeded-root on falls back to the own id for missing sessions and ancestors', () => {
+  const calls = []
+  const adapter = makeAdapter(calls)
+  const sessions = sessionStore([['session-child', seededHeader('session-child', 'session-gone')]])
+  apply(fakeContext(fakeLlm(adapter), sessions), { 'share-seeded-root': true })
+
+  // The child itself is not live.
+  adapter.stream({ sessionId: 'session-unloaded' })
+  // The child is live but its ancestor is not.
+  adapter.stream({ sessionId: 'session-child' })
+
+  assert.equal(calls[0].sessionId, 'unloaded')
+  assert.equal(calls[1].sessionId, 'child')
+})
+
+test('share-seeded-root on strips the prefix from the chosen root id', () => {
+  const calls = []
+  const adapter = makeAdapter(calls)
+  const sessions = sessionStore([
+    ['session-child', seededHeader('session-child', 'session-root-abc')],
+    ['session-root-abc', header('session-root-abc')],
+  ])
+  apply(fakeContext(fakeLlm(adapter), sessions), { 'share-seeded-root': true })
+
+  adapter.stream({ sessionId: 'session-child' })
+  assert.equal(calls[0].sessionId, 'root-abc')
+})
+
+test('share-seeded-root on stops at the last visited id on a parent cycle', () => {
+  const calls = []
+  const adapter = makeAdapter(calls)
+  const sessions = sessionStore([
+    ['session-a', seededHeader('session-a', 'session-b')],
+    ['session-b', seededHeader('session-b', 'session-a')],
+  ])
+  apply(fakeContext(fakeLlm(adapter), sessions), { 'share-seeded-root': true })
+
+  adapter.stream({ sessionId: 'session-a' })
+  assert.equal(calls[0].sessionId, 'b')
+})
+
+test('rootSessionId handles absent stores, bad ids, and missing entries', () => {
+  const sessions = sessionStore([
+    ['session-child', seededHeader('session-child', 'session-root')],
+    ['session-root', header('session-root')],
+    ['session-orphan', seededHeader('session-orphan', 'session-gone')],
+  ])
+
+  assert.equal(rootSessionId(sessions, 'session-child'), 'session-root')
+  assert.equal(rootSessionId(sessions, 'session-root'), 'session-root')
+  assert.equal(rootSessionId(sessions, 'session-orphan'), 'session-orphan')
+  assert.equal(rootSessionId(sessions, 'session-missing'), 'session-missing')
+  assert.equal(rootSessionId(undefined, 'session-child'), 'session-child')
+  assert.equal(rootSessionId({}, 'session-child'), 'session-child')
+  assert.equal(rootSessionId({ get() { throw new Error('boom') } }, 'session-child'), 'session-child')
+  assert.equal(rootSessionId(sessions, 42), 42)
+  assert.equal(rootSessionId(sessions, ''), '')
+  assert.equal(seededRootFor(sessions, 'session-child'), 'session-root')
+  assert.equal(seededRootFor(sessions, 'session-root'), undefined)
+})
+
+test('re-applying the plugin retargets the resolver when the option changes', () => {
+  const calls = []
+  const adapter = makeAdapter(calls)
+  const llm = fakeLlm(adapter)
+  const sessions = sessionStore([
+    ['session-child', seededHeader('session-child', 'session-root')],
+    ['session-root', header('session-root')],
+  ])
+
+  apply(fakeContext(llm, sessions), { 'share-seeded-root': false })
+  adapter.stream({ sessionId: 'session-child' })
+  apply(fakeContext(llm, sessions), { 'share-seeded-root': true })
+  adapter.stream({ sessionId: 'session-child' })
+  apply(fakeContext(llm, sessions), { 'share-seeded-root': false })
+  adapter.stream({ sessionId: 'session-child' })
+
+  assert.deepEqual(
+    calls.map((options) => options.sessionId),
+    ['child', 'root', 'child'],
+  )
+})
+
+test('session-title calls carry the hop-local purpose header', () => {
+  const ctx = fakeContext(fakeLlm(makeAdapter([])), sessionStore([]))
+  apply(ctx, {})
+
+  const titled = new Headers()
+  const tagged = ctx.fire('llm-pi-ai/request-headers', { purpose: 'session-title' }, titled, () => titled)
+  assert.equal(tagged.get('x-dsh-request-purpose'), 'session-title')
+
+  const plain = new Headers()
+  const untouched = ctx.fire('llm-pi-ai/request-headers', { purpose: undefined }, plain, () => plain)
+  assert.equal(untouched.get('x-dsh-request-purpose'), null)
+
+  const other = new Headers()
+  const otherOut = ctx.fire('llm-pi-ai/request-headers', { purpose: 'session-compact' }, other, () => other)
+  assert.equal(otherOut.get('x-dsh-request-purpose'), null)
 })

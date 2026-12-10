@@ -51,17 +51,67 @@ disabling the bundle restores the prefixed value for later requests.
 - Changing the value starts a new prompt-cache key on the provider side for the
   session in flight, so that session's cache is rebuilt once. Later requests are
   stable again.
+- With `share-seeded-root` on (the default), a seeded subagent child sends its
+  lineage id (the topmost root of a seeded chain, or the direct parent when that
+  parent is not seeded); every other session keeps its own id.
+- A `session-title` call carries `x-dsh-request-purpose: session-title`; the CPA
+  companion uses it to treat the title helper as an auxiliary call instead of a
+  full turn. That tag stays on the DSH-to-proxy hop: the CPA plugin strips it
+  before the upstream request.
+
+## Reuse the parent's cache for seeded subagents
+
+By default a seeded subagent child shares its lineage's provider key, so a
+soft-forked child reuses the parent's prompt-cache lineage instead of starting a
+new one even though its first request replays the parent's completed-turn prefix.
+The rewrite applies whenever the session header says `origin: 'subagent'` and
+`isSeeded: true`. A chain of seeded forks resolves to the topmost root; when the
+direct parent is not itself seeded, the parent's own id is the right lineage.
+Set `share-seeded-root: false` to give every session its own provider id again.
+
+```yaml
+share-seeded-root: true
+```
+
+With the option on, a seeded child's session-affinity headers and
+`prompt_cache_key` carry the prefix-free lineage id (the root of a seeded chain,
+or the direct parent when that parent is not seeded), so the provider can reuse
+the parent's cached prefix. The session id DSH stores, displays, and resumes is
+still the child's own id, and the plugin persists nothing.
+
+A cache hit additionally requires:
+
+- the parent to have a completed turn — the soft fork seeds from that prefix;
+- the child's first request to use the same model, reasoning effort, tool set,
+  and account as the parent's cached request;
+- the provider prompt-cache entry to still be within its TTL.
+
+Caveats:
+
+- All concurrent seeded children of one lineage share one `prompt_cache_key`;
+  their diverging suffixes compete for the same entry.
+- The CPA custom-header plugin synthesizes `thread_id` from this same value, so
+  with the option on `thread_id` becomes the lineage id as well.
+- Every seeded ancestor in the chain must be loadable from the live session
+  store (`ctx.sessions.get`). If the child or a seeded ancestor is not loaded,
+  the child falls back to its own id; load or resume the parent first when a hit
+  matters.
 
 ## Configuration
 
 ```yaml
 prefixes: [session-, session_, sess-, sess_]
+share-seeded-root: true
 ```
 
 Only a prefix that matches the start of the value is removed, and an empty
 remainder keeps the original value. The list is case-insensitive; an empty list
 falls back to the defaults. The default list matches the prefixes the CPA
 custom-header plugin recognizes.
+
+`share-seeded-root` defaults to `true`; a literal `false` gives every session
+its own provider id. See
+[Reuse the parent's cache for seeded subagents](#reuse-the-parents-cache-for-seeded-subagents).
 
 ## Development
 
@@ -77,5 +127,12 @@ JavaScript generation loads.
 
 The plugin wraps each registered adapter's `prepareCall` dispatch and rewrites
 `sessionId` only for the adapter. The `llm/stream` waterfall, request logs,
-billing, and session title keep seeing the original request object. Wrappers are
-retargeted when the prefix list changes and removed when the bundle is disabled.
+billing, and session title keep seeing the original request object. The
+`llm-pi-ai/request-headers` waterfall adds the `x-dsh-request-purpose:
+session-title` tag to title calls, so the CPA companion can classify them without
+reading prompt text. When `share-seeded-root` is on, the rewrite walks
+`header.parentSession` through `ctx.sessions.get` up a chain of seeded forks;
+when the direct parent is not seeded its own id is used, when the child or a
+seeded ancestor is not live the child keeps its own id, and a parent cycle stops
+at the last visited id. Wrappers are retargeted when the prefix list or the
+option changes and removed when the bundle is disabled.

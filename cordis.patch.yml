@@ -7,3 +7,4 @@
           - session_
           - sess-
           - sess_
+        share-seeded-root: true
