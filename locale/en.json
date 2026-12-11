@@ -1,6 +1,6 @@
 {
   "meta": {
     "title": "Plain session id",
-    "description": "Removes DSH's session- prefix from the session id sent to model providers, so session-affinity headers and the body prompt_cache_key carry the bare id. Applies to every provider after the next request."
+    "description": "Sends providers the bare DSH session id and lets seeded subagents and every fork reuse their lineage's prompt-cache key. Applies to every provider."
   }
 }

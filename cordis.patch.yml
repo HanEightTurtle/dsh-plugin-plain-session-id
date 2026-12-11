@@ -8,3 +8,4 @@
           - sess-
           - sess_
         share-seeded-root: true
+        share-fork-lineage: true

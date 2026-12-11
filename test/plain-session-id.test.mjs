@@ -1,29 +1,65 @@
 import { test } from 'node:test'
 import assert from 'node:assert/strict'
+import { mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs'
+import { tmpdir } from 'node:os'
+import { join } from 'node:path'
 import {
   apply,
+  defaultLineagePath,
+  installForkLineage,
+  lineageParentOf,
+  readLineage,
   resolvePrefixes,
+  resolveShareForkLineage,
   resolveShareSeededRoot,
   rewriteOptions,
   rootSessionId,
   seededRootFor,
   stripPrefix,
+  writeLineage,
 } from '../index.js'
 
-function fakeContext(llm, sessions) {
+/** A per-run DSH home so a default lineage path never touches the real one. */
+const TEST_HOME = mkdtempSync(join(tmpdir(), 'plain-session-id-home-'))
+process.on('exit', () => {
+  try {
+    rmSync(TEST_HOME, { recursive: true, force: true })
+  } catch {
+    /* a temporary directory that cannot be removed does not fail the run */
+  }
+})
+
+function fakeContext(llm, sessions, services = new Map()) {
+  if (!services.has('dshHomePath')) services.set('dshHomePath', TEST_HOME)
   const handlers = new Map()
-  let cleanup
+  const cleanups = []
+  const pending = []
   const ctx = {
     llm,
     sessions,
+    logger: { warn() {} },
+    get(name) {
+      return services.get(name)
+    },
+    provide(name, value) {
+      services.set(name, value)
+      runPending()
+    },
+    inject(deps, callback) {
+      if (deps.every((dep) => services.has(dep))) run(deps, callback)
+      else pending.push({ deps, callback })
+      return { dispose() {} }
+    },
     effect(fn) {
-      cleanup = fn()
+      const cleanup = fn()
+      if (typeof cleanup === 'function') cleanups.push(cleanup)
+      return cleanup
     },
     on(event, handler) {
       handlers.set(event, handler)
     },
     dispose() {
-      cleanup?.()
+      while (cleanups.length > 0) cleanups.pop()()
     },
     fire(event, ...args) {
       return handlers.get(event)?.(...args)
@@ -31,6 +67,19 @@ function fakeContext(llm, sessions) {
     has(event) {
       return handlers.has(event)
     },
+  }
+  function run(deps, callback) {
+    const scope = { ...ctx, get: (name) => services.get(name) }
+    for (const [name, value] of services) scope[name] = value
+    callback(scope)
+  }
+  function runPending() {
+    for (let index = pending.length - 1; index >= 0; index -= 1) {
+      const entry = pending[index]
+      if (!entry.deps.every((dep) => services.has(dep))) continue
+      pending.splice(index, 1)
+      run(entry.deps, entry.callback)
+    }
   }
   return ctx
 }
@@ -78,6 +127,15 @@ function sessionStore(entries) {
     get: (id) => map.get(id),
     list: () => [...map.values()],
   }
+}
+
+/** A temporary lineage file with an explicit graph, removed after the test. */
+function tempLineage(t, edges = {}) {
+  const dir = mkdtempSync(join(tmpdir(), 'plain-session-id-lineage-'))
+  t.after(() => rmSync(dir, { recursive: true, force: true }))
+  const file = join(dir, 'lineage.json')
+  writeFileSync(file, JSON.stringify({ version: 1, edges }))
+  return file
 }
 
 test('stripPrefix removes only a matching leading prefix', () => {
@@ -370,4 +428,253 @@ test('session-title calls carry the hop-local purpose header', () => {
   const other = new Headers()
   const otherOut = ctx.fire('llm-pi-ai/request-headers', { purpose: 'session-compact' }, other, () => other)
   assert.equal(otherOut.get('x-dsh-request-purpose'), null)
+})
+
+test('share-fork-lineage defaults on and only a literal false disables it', () => {
+  assert.equal(resolveShareForkLineage(undefined), true)
+  assert.equal(resolveShareForkLineage(null), true)
+  assert.equal(resolveShareForkLineage({}), true)
+  assert.equal(resolveShareForkLineage({ 'share-fork-lineage': true }), true)
+  assert.equal(resolveShareForkLineage({ 'share-fork-lineage': 'false' }), true)
+  assert.equal(resolveShareForkLineage({ 'share-fork-lineage': false }), false)
+})
+
+test('lineageParentOf follows the immediate-parent graph to its last mapped ancestor', () => {
+  assert.equal(lineageParentOf(new Map([['child', 'main']]), 'child'), 'main')
+  assert.equal(lineageParentOf(new Map([['child', 'mid'], ['mid', 'main']]), 'child'), 'main')
+  assert.equal(lineageParentOf(new Map([['child', 'main']]), 'main'), undefined)
+  assert.equal(lineageParentOf(new Map([['a', 'b'], ['b', 'a']]), 'a'), 'b')
+  assert.equal(lineageParentOf(new Map([['a', 'a']]), 'a'), undefined)
+  assert.equal(lineageParentOf(new Map([['a', '']]), 'a'), undefined)
+  assert.equal(lineageParentOf(undefined, 'a'), undefined)
+})
+
+test('lineage file round-trips through an atomic write and rejects malformed data', async (t) => {
+  const dir = mkdtempSync(join(tmpdir(), 'plain-session-id-lineage-'))
+  t.after(() => rmSync(dir, { recursive: true, force: true }))
+  const file = join(dir, 'nested', 'lineage.json')
+  assert.equal(readLineage(file).size, 0)
+  assert.equal(await writeLineage(file, new Map([['child', 'main']])), true)
+  assert.deepEqual([...readLineage(file)], [['child', 'main']])
+  assert.equal(readFileSync(file, 'utf8'), [
+    '{',
+    '  "version": 1,',
+    '  "edges": {',
+    '    "child": "main"',
+    '  }',
+    '}',
+    '',
+  ].join('\n'))
+  writeFileSync(file, '{not json')
+  assert.equal(readLineage(file).size, 0)
+})
+
+test('share-fork-lineage on reuses the immediate parent for an ordinary fork', (t) => {
+  const calls = []
+  const adapter = makeAdapter(calls)
+  const file = tempLineage(t, { 'session-child': 'session-main' })
+  const sessions = sessionStore([
+    ['session-child', header('session-child')],
+    ['session-main', header('session-main')],
+  ])
+  apply(fakeContext(fakeLlm(adapter), sessions), { 'fork-lineage-path': file })
+
+  adapter.stream({ sessionId: 'session-child' })
+  assert.equal(calls[0].sessionId, 'main')
+})
+
+test('share-fork-lineage resolves the chain before the seeded root', (t) => {
+  const calls = []
+  const adapter = makeAdapter(calls)
+  const file = tempLineage(t, { 'session-child': 'session-sub' })
+  const sessions = sessionStore([
+    ['session-child', header('session-child')],
+    ['session-sub', seededHeader('session-sub', 'session-root')],
+    ['session-root', header('session-root')],
+  ])
+  apply(fakeContext(fakeLlm(adapter), sessions), { 'fork-lineage-path': file })
+
+  adapter.stream({ sessionId: 'session-child' })
+  assert.equal(calls[0].sessionId, 'root')
+})
+
+test('share-seeded-root off keeps a mapped fork on its lineage parent', (t) => {
+  const calls = []
+  const adapter = makeAdapter(calls)
+  const file = tempLineage(t, { 'session-child': 'session-sub' })
+  const sessions = sessionStore([
+    ['session-child', header('session-child')],
+    ['session-sub', seededHeader('session-sub', 'session-root')],
+    ['session-root', header('session-root')],
+  ])
+  apply(fakeContext(fakeLlm(adapter), sessions), {
+    'fork-lineage-path': file,
+    'share-seeded-root': false,
+  })
+
+  adapter.stream({ sessionId: 'session-child' })
+  assert.equal(calls[0].sessionId, 'sub')
+})
+
+test('share-fork-lineage false ignores the graph and the fork hook', async (t) => {
+  const calls = []
+  const adapter = makeAdapter(calls)
+  const file = tempLineage(t, { 'session-child': 'session-main' })
+  const controller = { async fork() { return { sessionId: 'session-child' } } }
+  const sessions = sessionStore([
+    ['session-child', header('session-child')],
+    ['session-main', header('session-main')],
+  ])
+  const ctx = fakeContext(fakeLlm(adapter), sessions, new Map([['sessionController', controller]]))
+  apply(ctx, { 'fork-lineage-path': file, 'share-fork-lineage': false })
+
+  await controller.fork({ sessionId: 'session-main' })
+  adapter.stream({ sessionId: 'session-child' })
+  assert.equal(calls[0].sessionId, 'child')
+  // The existing edge is untouched: the option disables both the resolver and
+  // the fork hook, so this run must not rewrite the graph.
+  assert.deepEqual([...readLineage(file)], [['session-child', 'session-main']])
+  ctx.dispose()
+})
+
+test('purpose calls of a mapped fork use the fork own id on both adapter paths', async (t) => {
+  const calls = []
+  const adapter = makeAdapter(calls)
+  const file = tempLineage(t, { 'session-child': 'session-main' })
+  const sessions = sessionStore([
+    ['session-child', header('session-child')],
+    ['session-main', header('session-main')],
+  ])
+  apply(fakeContext(fakeLlm(adapter), sessions), { 'fork-lineage-path': file })
+
+  adapter.stream({ sessionId: 'session-child', purpose: 'session-title' })
+  const prepared = await adapter.prepareCall('cpa', 'deepseek-flash')
+  prepared.stream({ sessionId: 'session-child', purpose: 'session-title' })
+  assert.deepEqual(calls.map((options) => options.sessionId), ['child', 'child'])
+})
+
+test('purpose calls of an unmapped seeded child keep the legacy seeded root', (t) => {
+  const calls = []
+  const adapter = makeAdapter(calls)
+  const file = tempLineage(t, {})
+  const sessions = sessionStore([
+    ['session-child', seededHeader('session-child', 'session-root')],
+    ['session-root', header('session-root')],
+  ])
+  apply(fakeContext(fakeLlm(adapter), sessions), { 'fork-lineage-path': file })
+
+  adapter.stream({ sessionId: 'session-child', purpose: 'session-title' })
+  assert.equal(calls[0].sessionId, 'root')
+})
+
+test('the fork hook records the immediate source before the fork resolves', async (t) => {
+  const calls = []
+  const adapter = makeAdapter(calls)
+  const file = tempLineage(t, {})
+  let release
+  const gate = new Promise((resolve) => { release = resolve })
+  const originalFork = async () => {
+    await gate
+    return { sessionId: 'session-child' }
+  }
+  const controller = { fork: originalFork }
+  const ctx = fakeContext(
+    fakeLlm(adapter),
+    sessionStore([
+      ['session-child', header('session-child')],
+      ['session-main', header('session-main')],
+    ]),
+    new Map([['sessionController', controller]]),
+  )
+  apply(ctx, { 'fork-lineage-path': file })
+
+  const pending = controller.fork({ sessionId: 'session-main' })
+  release()
+  assert.deepEqual(await pending, { sessionId: 'session-child' })
+  adapter.stream({ sessionId: 'session-child' })
+  assert.equal(calls[0].sessionId, 'main')
+  assert.deepEqual(JSON.parse(readFileSync(file, 'utf8')).edges, { 'session-child': 'session-main' })
+  ctx.dispose()
+  assert.equal(controller.fork, originalFork)
+})
+
+test('a late Session controller installs the fork hook', async (t) => {
+  const calls = []
+  const adapter = makeAdapter(calls)
+  const file = tempLineage(t, {})
+  const ctx = fakeContext(
+    fakeLlm(adapter),
+    sessionStore([
+      ['session-child', header('session-child')],
+      ['session-main', header('session-main')],
+    ]),
+  )
+  apply(ctx, { 'fork-lineage-path': file })
+
+  const controller = { async fork() { return { sessionId: 'session-child' } } }
+  ctx.provide('sessionController', controller)
+  await controller.fork({ sessionId: 'session-main' })
+  adapter.stream({ sessionId: 'session-child' })
+  assert.equal(calls[0].sessionId, 'main')
+  ctx.dispose()
+})
+
+test('a rejected fork records nothing', async (t) => {
+  const calls = []
+  const adapter = makeAdapter(calls)
+  const file = tempLineage(t, {})
+  const controller = { async fork() { throw new Error('boom') } }
+  const ctx = fakeContext(
+    fakeLlm(adapter),
+    sessionStore([['session-child', header('session-child')]]),
+    new Map([['sessionController', controller]]),
+  )
+  apply(ctx, { 'fork-lineage-path': file })
+
+  await assert.rejects(controller.fork({ sessionId: 'session-main' }), /boom/)
+  adapter.stream({ sessionId: 'session-child' })
+  assert.equal(calls[0].sessionId, 'child')
+  assert.equal(readLineage(file).size, 0)
+  ctx.dispose()
+})
+
+test('installForkLineage retargets an existing wrapper and restores the own method', async () => {
+  const original = async () => ({ sessionId: 'session-child' })
+  const controller = { fork: original }
+  const first = new Map()
+  const second = new Map()
+  const restoreFirst = installForkLineage(controller, first, () => {})
+  const restoreSecond = installForkLineage(controller, second, () => {})
+
+  await controller.fork({ sessionId: 'session-main' })
+  assert.equal(first.size, 0)
+  assert.equal(second.get('session-child'), 'session-main')
+
+  // HMR order: the old cleanup may run after the new install retargeted the
+  // wrapper. It must not restore the original over the live generation.
+  restoreFirst()
+  assert.notEqual(controller.fork, original)
+  await controller.fork({ sessionId: 'session-main-2' })
+  assert.equal(second.get('session-child'), 'session-main-2')
+
+  restoreSecond()
+  assert.equal(controller.fork, original)
+})
+
+test('installForkLineage restores an inherited fork without leaving an own property', () => {
+  const proto = { async fork() { return { sessionId: 'session-child' } } }
+  const controller = Object.create(proto)
+  const restore = installForkLineage(controller, new Map(), () => {})
+  assert.equal(Object.prototype.hasOwnProperty.call(controller, 'fork'), true)
+  restore()
+  assert.equal(Object.prototype.hasOwnProperty.call(controller, 'fork'), false)
+  assert.equal(controller.fork, proto.fork)
+})
+
+test('defaultLineagePath follows dshHomePath', () => {
+  const home = join(TEST_HOME, 'home')
+  assert.equal(
+    defaultLineagePath({ get: (name) => name === 'dshHomePath' ? home : undefined }),
+    join(home, 'storages', 'plain-session-id', 'fork-lineage.json'),
+  )
 })

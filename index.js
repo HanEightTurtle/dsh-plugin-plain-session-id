@@ -15,7 +15,20 @@
  * The default-on `share-seeded-root` mode additionally points a seeded subagent
  * child's provider-facing id at its topmost ancestor, so a soft-forked child
  * reuses the parent's prompt-cache lineage. DSH's stored id is never changed.
+ *
+ * The default-on `share-fork-lineage` mode extends the same idea to every
+ * `sessions.fork` child. The plugin wraps the Session controller's `fork`
+ * dispatch and records each child's immediate source; the adapter resolver
+ * walks that graph before the existing seeded-root walk. The graph is a local
+ * plugin-owned file, not a Session mutation, and a failed write never fails the
+ * fork.
  */
+
+import { existsSync, readFileSync } from 'node:fs'
+import { mkdir, rename, unlink, writeFile } from 'node:fs/promises'
+import { randomUUID } from 'node:crypto'
+import { homedir } from 'node:os'
+import { dirname, join } from 'node:path'
 
 const DEFAULT_PREFIXES = ['session-', 'session_', 'sess-', 'sess_']
 
@@ -28,6 +41,18 @@ const PURPOSE_HEADER = 'x-dsh-request-purpose'
 
 /** Identify an adapter this module already wrapped, across HMR generations. */
 const PATCH = Symbol.for('dsh-plugin-plain-session-id/patch')
+
+/** Identify a Session controller this module already wrapped, across HMR generations. */
+const FORK_PATCH = Symbol.for('dsh-plugin-plain-session-id/fork-lineage')
+
+/** On-disk schema version for the fork-lineage graph. */
+const LINEAGE_VERSION = 1
+
+/** Defensive bound for a corrupt or adversarial lineage graph. */
+const MAX_LINEAGE_DEPTH = 64
+
+/** Serialize graph writes per path across re-applies and concurrent forks. */
+const WRITE_QUEUES = new Map()
 
 export const name = 'plain-session-id'
 
@@ -65,6 +90,17 @@ export function stripPrefix(value, prefixes) {
 export function resolveShareSeededRoot(config) {
   if (config === null || typeof config !== 'object') return true
   return config['share-seeded-root'] !== false
+}
+
+/**
+ * The fork-lineage mode is on by default and independent of seeded-root:
+ * only a literal `false` turns it off, so an absent key, a fresh config, or a
+ * non-boolean value keeps the default. With no recorded forks the option has
+ * no effect at all.
+ */
+export function resolveShareForkLineage(config) {
+  if (config === null || typeof config !== 'object') return true
+  return config['share-fork-lineage'] !== false
 }
 
 /** Read a live session defensively; an absent store, `get`, or entry yields undefined. */
@@ -122,10 +158,179 @@ export function rootSessionId(sessions, id) {
 }
 
 /**
+ * Default graph path under the DSH home. `dshHomePath` is the app-boot service;
+ * `DSH_HOME` and the OS home are fallbacks for minimal contexts.
+ */
+export function defaultLineagePath(ctx) {
+  let home
+  try {
+    home = ctx?.get?.('dshHomePath')
+  } catch {
+    home = undefined
+  }
+  if (typeof home !== 'string' || home.trim() === '') home = process.env.DSH_HOME
+  if (typeof home !== 'string' || home.trim() === '') home = join(homedir(), '.dsh')
+  if (home === '~') home = homedir()
+  else if (home.startsWith('~/') || home.startsWith('~\\')) home = join(homedir(), home.slice(2))
+  return join(home, 'storages', 'plain-session-id', 'fork-lineage.json')
+}
+
+/**
+ * Load the local `child -> immediate source` graph. A missing, malformed, or
+ * future-version file yields an empty graph; the next successful fork rewrites
+ * it. The graph is plugin-owned state, separate from every Session log.
+ */
+export function readLineage(file) {
+  try {
+    if (typeof file !== 'string' || file === '' || !existsSync(file)) return new Map()
+    const parsed = JSON.parse(readFileSync(file, 'utf8'))
+    if (parsed === null || typeof parsed !== 'object' || parsed.version !== LINEAGE_VERSION
+      || parsed.edges === null || typeof parsed.edges !== 'object' || Array.isArray(parsed.edges)) {
+      return new Map()
+    }
+    const graph = new Map()
+    for (const [child, parent] of Object.entries(parsed.edges)) {
+      if (typeof child === 'string' && child !== '' && typeof parent === 'string' && parent !== '') {
+        graph.set(child, parent)
+      }
+    }
+    return graph
+  } catch {
+    return new Map()
+  }
+}
+
+/**
+ * Persist the graph atomically. A failure is reported to the caller but never
+ * thrown into a model request or a fork. The Windows fallback keeps the bytes
+ * when replacing an existing destination is refused.
+ */
+export async function writeLineage(file, graph) {
+  if (typeof file !== 'string' || file === '' || !(graph instanceof Map)) return false
+  let temp
+  try {
+    await mkdir(dirname(file), { recursive: true, mode: 0o700 })
+    temp = `${file}.${process.pid}.${randomUUID()}.tmp`
+    const text = `${JSON.stringify({ version: LINEAGE_VERSION, edges: Object.fromEntries(graph) }, null, 2)}\n`
+    await writeFile(temp, text, { mode: 0o600 })
+    try {
+      await rename(temp, file)
+    } catch {
+      await writeFile(file, text, { mode: 0o600 })
+      try { await unlink(temp) } catch { /* the temporary file is best-effort */ }
+    }
+    return true
+  } catch {
+    if (typeof temp === 'string') {
+      try { await unlink(temp) } catch { /* the temporary file is best-effort */ }
+    }
+    return false
+  }
+}
+
+/**
+ * Follow the immediate-parent graph from `id` to its last mapped ancestor.
+ * The graph stores stored DSH SessionIds; seeded-root resolution is the
+ * caller's job, so a fork of a seeded child still resolves to its provider
+ * root. A cycle stops at the last visited id so corrupt data cannot hang.
+ */
+export function lineageParentOf(graph, id) {
+  if (!(graph instanceof Map) || typeof id !== 'string' || id === '') return undefined
+  let current = id
+  let moved = false
+  const visited = new Set([id])
+  for (let depth = 0; depth < MAX_LINEAGE_DEPTH; depth += 1) {
+    const next = graph.get(current)
+    if (typeof next !== 'string' || next === '' || next === current || visited.has(next)) break
+    moved = true
+    current = next
+    visited.add(next)
+  }
+  return moved ? current : undefined
+}
+
+/**
+ * Wrap one Session controller's `fork` so every child records its immediate
+ * source before the call resolves. The in-memory graph is authoritative for
+ * the next provider request; `persist` is best-effort. A failed write never
+ * fails the fork. Re-applying retargets the existing wrapper.
+ */
+export function installForkLineage(controller, graph, persist) {
+  if (controller === null || (typeof controller !== 'object' && typeof controller !== 'function')) {
+    return () => {}
+  }
+  const existing = controller[FORK_PATCH]
+  if (existing !== undefined) {
+    // A re-apply (HMR or config change) retargets the live wrapper. The
+    // generation token makes every older cleanup inert: the last install owns
+    // the only cleanup that may restore the original method.
+    const token = Symbol('plain-session-id/fork-lineage-generation')
+    existing.graph = graph
+    existing.persist = persist
+    existing.token = token
+    return () => {
+      if (existing.token !== token) return
+      existing.restore?.()
+    }
+  }
+  const original = controller.fork
+  if (typeof original !== 'function') return () => {}
+  const ownDescriptor = Object.getOwnPropertyDescriptor(controller, 'fork')
+  const state = {
+    graph,
+    persist,
+    token: Symbol('plain-session-id/fork-lineage-generation'),
+  }
+  const fork = async function fork(request) {
+    const result = await original.call(this, request)
+    try {
+      const child = result !== null && typeof result === 'object' ? result.sessionId : undefined
+      const source = request !== null && typeof request === 'object' ? request.sessionId : undefined
+      if (typeof child === 'string' && child !== '' && typeof source === 'string' && source !== '') {
+        state.graph.set(child, source)
+        if (typeof state.persist === 'function') await state.persist()
+      }
+    } catch {
+      /* lineage is best-effort; the fork result stands */
+    }
+    return result
+  }
+  const restore = () => {
+    try {
+      if (controller.fork !== fork) return
+      // Restore the exact own descriptor when the method was an own property;
+      // otherwise delete the wrapper so the prototype method is visible again.
+      if (ownDescriptor !== undefined) Object.defineProperty(controller, 'fork', ownDescriptor)
+      else delete controller.fork
+      delete controller[FORK_PATCH]
+    } catch {
+      /* an unrestorable wrapper is inert without this module */
+    }
+  }
+  state.restore = restore
+  try {
+    Object.defineProperty(controller, FORK_PATCH, { value: state, configurable: true })
+    // `Object.defineProperty`, not assignment: the controller may be a Cordis
+    // traceable proxy, and this defines the own wrapper on its service target.
+    Object.defineProperty(controller, 'fork', { value: fork, configurable: true, writable: true })
+  } catch {
+    try { delete controller[FORK_PATCH] } catch { /* a sealed controller cannot be wrapped */ }
+    return () => {}
+  }
+  const token = state.token
+  return () => {
+    if (state.token !== token) return
+    restore()
+  }
+}
+
+/**
  * Copy the call options with a prefix-free `sessionId`. Any failure returns the
  * original object so a malformed request never fails because of this plugin.
- * The optional `resolveRoot` maps the id (for a seeded subagent, to its root)
- * before the prefix is removed; an absent or empty result keeps the own id.
+ * The optional `resolveRoot` maps the id (for a fork lineage or a seeded
+ * subagent, to its root) before the prefix is removed; an absent or empty
+ * result keeps the own id. `purpose` lets auxiliary calls opt out of the fork
+ * lineage without changing the legacy seeded-root behavior.
  */
 export function rewriteOptions(options, prefixes, resolveRoot) {
   try {
@@ -135,7 +340,7 @@ export function rewriteOptions(options, prefixes, resolveRoot) {
     const text = String(current)
     let chosen = text
     if (typeof resolveRoot === 'function') {
-      const root = resolveRoot(text)
+      const root = resolveRoot(text, options.purpose)
       if (typeof root === 'string' && root !== '') chosen = root
     }
     const bare = stripPrefix(chosen, prefixes)
@@ -270,10 +475,86 @@ function registeredAdapters(llm) {
   return adapters
 }
 
+/** Resolve the configured graph path, falling back to the DSH home. */
+function configuredLineagePath(ctx, config) {
+  const raw = config !== null && typeof config === 'object' ? config['fork-lineage-path'] : undefined
+  if (typeof raw === 'string' && raw.trim() !== '') return raw.trim()
+  return defaultLineagePath(ctx)
+}
+
 export function apply(ctx, config) {
   const prefixes = resolvePrefixes(config)
+  const shareSeededRoot = resolveShareSeededRoot(config)
+  const shareForkLineage = resolveShareForkLineage(config)
   // Off keeps the historical path: no session lookups and no resolver call.
-  const resolveRoot = resolveShareSeededRoot(config) ? (id) => rootSessionId(ctx.sessions, id) : undefined
+  const seeded = (target) => shareSeededRoot ? rootSessionId(ctx.sessions, target) : target
+  const graph = shareForkLineage ? new Map() : undefined
+  let lineageFile
+  let persistLineage
+  if (shareForkLineage) {
+    lineageFile = configuredLineagePath(ctx, config)
+    const loaded = readLineage(lineageFile)
+    for (const [child, parent] of loaded) graph.set(child, parent)
+    // Writes are serialized per path and snapshot the graph at call time, so
+    // concurrent forks of one generation and a re-apply's newer generation
+    // cannot commit in reverse order and lose an edge. The fork awaits the
+    // chain before resolving; a write failure only warns.
+    persistLineage = () => {
+      const snapshot = new Map(graph)
+      const previous = WRITE_QUEUES.get(lineageFile) ?? Promise.resolve()
+      const next = previous
+        .then(() => writeLineage(lineageFile, snapshot))
+        .then((written) => {
+          if (written) return
+          try {
+            ctx.logger?.warn(`plain-session-id: failed to write fork lineage to ${lineageFile}`)
+          } catch {
+            /* a logger that is absent or throws cannot fail the fork */
+          }
+        })
+        .catch(() => {
+          /* writeLineage reports failure; never reject the fork */
+        })
+      WRITE_QUEUES.set(lineageFile, next)
+      return next
+    }
+  }
+  // A mapped fork reuses its lineage's provider id for ordinary turns. An
+  // auxiliary call with a purpose uses the fork's own id instead, so a title
+  // or token-count request cannot pollute the lineage's cache entry. An
+  // unmapped session keeps the legacy seeded-root behavior.
+  const resolveRoot = shareSeededRoot || shareForkLineage
+    ? (id, purpose) => {
+        const owner = shareForkLineage ? lineageParentOf(graph, id) : undefined
+        if (purpose !== undefined) {
+          if (owner !== undefined) return id
+          return seeded(id)
+        }
+        if (owner !== undefined) return seeded(owner)
+        return seeded(id)
+      }
+    : undefined
+
+  if (shareForkLineage) {
+    const install = (scope) => installForkLineage(
+      scope?.sessionController ?? scope?.get?.('sessionController'),
+      graph,
+      persistLineage,
+    )
+    if (typeof ctx.inject === 'function') {
+      ctx.inject(['sessionController'], (scope) => {
+        const restore = install(scope)
+        if (typeof scope.effect === 'function') {
+          scope.effect(() => restore, 'plain-session-id: fork lineage')
+        }
+      })
+    } else {
+      // Minimal contexts (and a few tests) expose the service directly rather
+      // than through Cordis injection; install when it is already present.
+      install(ctx)
+    }
+  }
+
   const patched = new Set()
   const patchAll = () => {
     try {
