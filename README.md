@@ -184,8 +184,10 @@ See [Reuse the parent's cache for every fork](#reuse-the-parents-cache-for-every
 
 ## Development
 
-The `0.3.0` release adds fork-lineage reuse. It is tested in a linked profile;
-restart DSH after module changes so the new JavaScript generation loads.
+The `0.3.1` release adds a raster storefront icon and a tighter package
+description; runtime behavior is unchanged from `0.3.0`. It is tested in a
+linked profile; restart DSH after module changes so the new JavaScript
+generation loads.
 
 ```sh
 node --test test/*.mjs
