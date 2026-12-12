@@ -1,6 +1,6 @@
 {
   "name": "dsh-plugin-plain-session-id",
-  "version": "0.3.2",
+  "version": "0.3.3",
   "type": "module",
   "description": "Strips a leading prefix from the DSH session id providers receive and lets seeded subagents and conversation forks reuse their lineage's prompt-cache key.",
   "icon": "./assets/icon-180.png",

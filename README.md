@@ -219,6 +219,10 @@ See [Reuse the parent's cache for every fork](#reuse-the-parents-cache-for-every
 
 ## Development
 
+The `0.3.3` release is the first one published by CI through npm's trusted
+publisher, with a signed provenance attestation; it has no runtime changes over
+`0.3.2`.
+
 The `0.3.2` release fixes fork-lineage cleanup under Cordis's traceable service
 proxies, alternates the fork and seeded lineage walk, keeps the graph across
 re-applies, and adds `exclude-providers` for providers whose request extensions
