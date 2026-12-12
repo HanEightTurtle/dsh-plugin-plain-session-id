@@ -42,9 +42,17 @@ To update, uninstall the bundle and add it again with the new pinned commit, or
 call `plugin_manager`'s `updateBundle` with the same repository pinned to the new
 commit.
 
-The package is not published on npm. To publish it, remove `"private": true`
-first; a registry install then supports version listing and the Plugins page's
-update flow.
+The same bundle is published on npm, so a registry install also gives the
+Plugins page a version list to update from. Available versions:
+
+```sh
+npm view dsh-plugin-plain-session-id version
+```
+
+Release publishing runs in CI: pushing a `vX.Y.Z` tag triggers the `publish`
+workflow, which fails if the tag and `package.json`'s `version` disagree and
+otherwise publishes through npm's trusted publisher. No npm token is stored in
+the repository or in Actions secrets.
 
 ## Use
 

@@ -1,0 +1,46 @@
+name: publish
+
+on:
+  push:
+    tags: ['v*']
+
+# Trusted publishing: npm exchanges the Actions OIDC token for a short-lived
+# publish credential, so no NPM_TOKEN secret and no .npmrc auth line is needed.
+# The workflow file name is part of the trusted-publisher binding on npmjs.com;
+# renaming it requires updating the package's publishing settings there.
+permissions:
+  contents: read
+  id-token: write
+
+concurrency:
+  group: publish-${{ github.ref }}
+  cancel-in-progress: false
+
+jobs:
+  npm:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: actions/setup-node@v4
+        with:
+          node-version: '24'
+
+      # Trusted publishing needs npm >= 11.5.1; pin the major to avoid drift.
+      # registry-url is deliberately omitted so setup-node does not write a
+      # .npmrc with an undefined auth token.
+      - run: npm install -g npm@11
+
+      - run: npm test
+
+      - name: Check the tag matches package.json
+        run: |
+          expected="v$(node -p 'require("./package.json").version')"
+          if [ "$expected" != "$GITHUB_REF_NAME" ]; then
+            echo "tag $GITHUB_REF_NAME does not match package.json $expected" >&2
+            exit 1
+          fi
+
+      # --provenance needs a public repository; it publishes a signed
+      # attestation linking the tarball to this commit and workflow.
+      - run: npm publish --provenance --access public
