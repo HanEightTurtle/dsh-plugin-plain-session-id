@@ -1,6 +1,6 @@
 {
   "meta": {
     "title": "Plain session id",
-    "description": "Sends providers the bare DSH session id and lets seeded subagents and every fork reuse their lineage's prompt-cache key. Applies to every provider."
+    "description": "Sends providers the bare DSH session id and lets seeded subagents and conversation forks reuse their lineage's prompt-cache key. Applies to every provider route not listed in exclude-providers."
   }
 }

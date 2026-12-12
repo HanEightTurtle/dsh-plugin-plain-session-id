@@ -7,8 +7,11 @@ import {
   apply,
   defaultLineagePath,
   installForkLineage,
+  isReplaceFallback,
   lineageParentOf,
+  lineageRootFor,
   readLineage,
+  resolveExcludedProviders,
   resolvePrefixes,
   resolveShareForkLineage,
   resolveShareSeededRoot,
@@ -82,6 +85,25 @@ function fakeContext(llm, sessions, services = new Map()) {
     }
   }
   return ctx
+}
+
+/**
+ * A Cordis-like traceable controller: every function-valued property access
+ * yields a fresh method proxy, so identity comparisons against the previous
+ * read fail exactly as they do through a real service proxy.
+ */
+function traceableController(target) {
+  return new Proxy(target, {
+    get(object, property, receiver) {
+      const value = Reflect.get(object, property, receiver)
+      if (property === 'fork' && typeof value === 'function') {
+        return new Proxy(value, {
+          apply: (method, thisArg, args) => Reflect.apply(method, thisArg, args),
+        })
+      }
+      return value
+    },
+  })
 }
 
 function fakeLlm(adapter) {
@@ -677,4 +699,211 @@ test('defaultLineagePath follows dshHomePath', () => {
     defaultLineagePath({ get: (name) => name === 'dshHomePath' ? home : undefined }),
     join(home, 'storages', 'plain-session-id', 'fork-lineage.json'),
   )
+})
+
+test('installForkLineage restores its wrapper through a traceable proxy', async () => {
+  const target = { async fork(request) { return { sessionId: `child-of-${request.sessionId}` } } }
+  const originalFork = target.fork
+  const controller = traceableController(target)
+  const graph = new Map()
+  const restore = installForkLineage(controller, graph, () => {})
+
+  await controller.fork({ sessionId: 'A' })
+  assert.deepEqual([...graph], [['child-of-A', 'A']])
+
+  restore()
+  assert.equal(Object.getOwnPropertyDescriptor(target, 'fork')?.value, originalFork)
+
+  await controller.fork({ sessionId: 'B' })
+  assert.deepEqual([...graph], [['child-of-A', 'A']])
+})
+
+test('an older adapter generation cannot restore over a newer one', () => {
+  const calls = []
+  const adapter = makeAdapter(calls)
+  const originalStream = adapter.stream
+  const ctx1 = fakeContext(fakeLlm(adapter))
+  apply(ctx1, {})
+  const wrapped = adapter.stream
+
+  const ctx2 = fakeContext(fakeLlm(adapter))
+  apply(ctx2, {})
+
+  ctx1.dispose()
+  assert.equal(adapter.stream, wrapped)
+  adapter.stream({ sessionId: 'session-abc' })
+  assert.equal(calls.at(-1).sessionId, 'abc')
+
+  ctx2.dispose()
+  assert.equal(adapter.stream, originalStream)
+})
+
+test('a re-apply keeps edges recorded before the file was replaced', async (t) => {
+  const calls = []
+  const adapter = makeAdapter(calls)
+  const file = tempLineage(t, {})
+  const sessions = sessionStore([
+    ['child-of-session-main', header('child-of-session-main')],
+    ['session-main', header('session-main')],
+  ])
+  const controller = { async fork(request) { return { sessionId: `child-of-${request.sessionId}` } } }
+  const services = new Map([['sessionController', controller]])
+  const ctx1 = fakeContext(fakeLlm(adapter), sessions, new Map(services))
+  apply(ctx1, { 'fork-lineage-path': file })
+
+  await controller.fork({ sessionId: 'session-main' })
+  writeFileSync(file, JSON.stringify({ version: 1, edges: {} }))
+
+  const ctx2 = fakeContext(fakeLlm(adapter), sessions, new Map(services))
+  apply(ctx2, { 'fork-lineage-path': file })
+  adapter.stream({ sessionId: 'child-of-session-main' })
+  assert.equal(calls.at(-1).sessionId, 'main')
+
+  await controller.fork({ sessionId: 'session-second' })
+  assert.deepEqual(JSON.parse(readFileSync(file, 'utf8')).edges, {
+    'child-of-session-main': 'session-main',
+    'child-of-session-second': 'session-second',
+  })
+  ctx1.dispose()
+  ctx2.dispose()
+})
+
+test('lineageRootFor alternates fork and seeded parents to the final root', () => {
+  const sessions = sessionStore([
+    ['session-A', header('session-A')],
+    ['session-B', header('session-B', { isSeeded: true })],
+    ['session-C', seededHeader('session-C', 'session-B')],
+    ['session-D', header('session-D', { isSeeded: true })],
+  ])
+  const graph = new Map([
+    ['session-B', 'session-A'],
+    ['session-D', 'session-C'],
+  ])
+
+  assert.equal(lineageRootFor(sessions, graph, 'session-A'), undefined)
+  assert.equal(lineageRootFor(sessions, graph, 'session-B'), 'session-A')
+  assert.equal(lineageRootFor(sessions, graph, 'session-C'), 'session-A')
+  assert.equal(lineageRootFor(sessions, graph, 'session-D'), 'session-A')
+})
+
+test('share-fork-lineage resolves a fork of a seeded child to the fork root', (t) => {
+  const calls = []
+  const adapter = makeAdapter(calls)
+  const file = tempLineage(t, {
+    'session-B': 'session-A',
+    'session-D': 'session-C',
+  })
+  const sessions = sessionStore([
+    ['session-A', header('session-A')],
+    ['session-B', header('session-B', { isSeeded: true })],
+    ['session-C', seededHeader('session-C', 'session-B')],
+    ['session-D', header('session-D', { isSeeded: true })],
+  ])
+  apply(fakeContext(fakeLlm(adapter), sessions), { 'fork-lineage-path': file })
+
+  for (const id of ['session-A', 'session-B', 'session-C', 'session-D']) {
+    adapter.stream({ sessionId: id })
+  }
+  assert.deepEqual(calls.map((options) => options.sessionId), ['A', 'A', 'A', 'A'])
+})
+
+test('a purpose call of an unmapped seeded child keeps the seeded parent', (t) => {
+  const calls = []
+  const adapter = makeAdapter(calls)
+  const file = tempLineage(t, { 'session-B': 'session-A' })
+  const sessions = sessionStore([
+    ['session-A', header('session-A')],
+    ['session-B', header('session-B', { isSeeded: true })],
+    ['session-C', seededHeader('session-C', 'session-B')],
+  ])
+  apply(fakeContext(fakeLlm(adapter), sessions), { 'fork-lineage-path': file })
+
+  adapter.stream({ sessionId: 'session-C' })
+  adapter.stream({ sessionId: 'session-C', purpose: 'session-title' })
+  assert.deepEqual(calls.map((options) => options.sessionId), ['A', 'B'])
+})
+
+test('excluded providers keep the stored session id on both adapter paths', async () => {
+  const calls = []
+  const adapter = makeAdapter(calls)
+  apply(fakeContext(fakeLlm(adapter)), { 'exclude-providers': ['official'] })
+
+  adapter.stream({ provider: 'official', sessionId: 'session-abc' })
+  adapter.stream({ provider: 'cpa', sessionId: 'session-abc' })
+  const official = await adapter.prepareCall('official', 'm')
+  official.stream({ provider: 'official', sessionId: 'session-abc' })
+  const cpa = await adapter.prepareCall('cpa', 'm')
+  cpa.stream({ provider: 'cpa', sessionId: 'session-abc' })
+
+  assert.deepEqual(calls.map((options) => options.sessionId), ['session-abc', 'abc', 'session-abc', 'abc'])
+})
+
+test('a re-apply retargets the excluded provider set', () => {
+  const calls = []
+  const adapter = makeAdapter(calls)
+  const ctx1 = fakeContext(fakeLlm(adapter))
+  apply(ctx1, { 'exclude-providers': ['cpa'] })
+  adapter.stream({ provider: 'cpa', sessionId: 'session-abc' })
+  assert.equal(calls[0].sessionId, 'session-abc')
+
+  const ctx2 = fakeContext(fakeLlm(adapter))
+  apply(ctx2, {})
+  adapter.stream({ provider: 'cpa', sessionId: 'session-abc' })
+  assert.equal(calls[1].sessionId, 'abc')
+  ctx1.dispose()
+  ctx2.dispose()
+})
+
+test('resolveExcludedProviders trims strings and ignores other values', () => {
+  assert.deepEqual([...resolveExcludedProviders({ 'exclude-providers': [' official ', 42, '', 'cpa'] })], ['official', 'cpa'])
+  assert.equal(resolveExcludedProviders(undefined).size, 0)
+  assert.equal(resolveExcludedProviders({ 'exclude-providers': 'official' }).size, 0)
+})
+
+test('a base-style adapter rewrites the id only once', async () => {
+  const calls = []
+  const adapter = {
+    async prepareCall() {
+      return { model: 'x', stream: (options) => this.stream(options) }
+    },
+    stream(options) {
+      calls.push(options)
+      return []
+    },
+  }
+  apply(fakeContext(fakeLlm(adapter)), { 'share-seeded-root': false })
+
+  const prepared = await adapter.prepareCall('cpa', 'x')
+  prepared.stream({ sessionId: 'session-sess-abc' })
+  adapter.stream({ sessionId: 'session-sess-abc' })
+  assert.deepEqual(calls.map((options) => options.sessionId), ['sess-abc', 'sess-abc'])
+})
+
+test('only replacement refusals use the direct-write fallback', () => {
+  assert.equal(isReplaceFallback({ code: 'EPERM' }), true)
+  assert.equal(isReplaceFallback({ code: 'EEXIST' }), true)
+  assert.equal(isReplaceFallback({ code: 'EXDEV' }), false)
+  assert.equal(isReplaceFallback({ code: 'EACCES' }), false)
+  assert.equal(isReplaceFallback({ code: 'EIO' }), false)
+  assert.equal(isReplaceFallback(undefined), false)
+  assert.equal(isReplaceFallback(null), false)
+})
+
+test('a foreign fork wrapper lets a later install recover', async () => {
+  const target = { async fork() { return { sessionId: 'child-of-own' } } }
+  const controller = traceableController(target)
+  const first = new Map()
+  const restoreFirst = installForkLineage(controller, first, () => {})
+
+  const foreign = async () => ({ sessionId: 'child-of-foreign' })
+  Object.defineProperty(controller, 'fork', { value: foreign, configurable: true, writable: true })
+  restoreFirst()
+
+  const second = new Map()
+  const restoreSecond = installForkLineage(controller, second, () => {})
+  await controller.fork({ sessionId: 'A' })
+  assert.deepEqual([...second], [['child-of-foreign', 'A']])
+
+  restoreSecond()
+  assert.equal(Object.getOwnPropertyDescriptor(target, 'fork')?.value, foreign)
 })

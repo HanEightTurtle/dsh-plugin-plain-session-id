@@ -17,11 +17,12 @@
  * reuses the parent's prompt-cache lineage. DSH's stored id is never changed.
  *
  * The default-on `share-fork-lineage` mode extends the same idea to every
- * `sessions.fork` child. The plugin wraps the Session controller's `fork`
- * dispatch and records each child's immediate source; the adapter resolver
- * walks that graph before the existing seeded-root walk. The graph is a local
- * plugin-owned file, not a Session mutation, and a failed write never fails the
- * fork.
+ * `sessionController.fork` child. The plugin wraps the Session controller's
+ * `fork` dispatch and records each child's immediate source; the adapter
+ * resolver alternates between that graph and the seeded-root walk until
+ * neither moves. The graph is a local plugin-owned file, not a Session
+ * mutation, and a failed write never fails the fork. A provider route listed
+ * in `exclude-providers` keeps its stored id for in-process request extensions.
  */
 
 import { existsSync, readFileSync } from 'node:fs'
@@ -53,6 +54,12 @@ const MAX_LINEAGE_DEPTH = 64
 
 /** Serialize graph writes per path across re-applies and concurrent forks. */
 const WRITE_QUEUES = new Map()
+
+/** Reuse one in-memory graph per lineage file across re-applies of this module. */
+const LINEAGE_GRAPHS = new Map()
+
+/** Mark a copied options object that this module already rewrote once. */
+const REWRITTEN_OPTIONS = new WeakSet()
 
 export const name = 'plain-session-id'
 
@@ -101,6 +108,24 @@ export function resolveShareSeededRoot(config) {
 export function resolveShareForkLineage(config) {
   if (config === null || typeof config !== 'object') return true
   return config['share-fork-lineage'] !== false
+}
+
+/**
+ * Provider routes that keep their stored session id. Some providers run
+ * in-process request extensions that look the session up by `sessionId`; a
+ * rewritten value would make that lookup fail, so an affected route can opt
+ * out without disabling the plugin for every provider.
+ */
+export function resolveExcludedProviders(config) {
+  const raw = config !== null && typeof config === 'object' ? config['exclude-providers'] : undefined
+  const source = Array.isArray(raw) ? raw : []
+  const providers = new Set()
+  for (const item of source) {
+    if (typeof item !== 'string') continue
+    const provider = item.trim()
+    if (provider !== '') providers.add(provider)
+  }
+  return providers
 }
 
 /** Read a live session defensively; an absent store, `get`, or entry yields undefined. */
@@ -201,6 +226,35 @@ export function readLineage(file) {
 }
 
 /**
+ * The shared graph for one lineage file. Every re-apply of this module reuses
+ * the same Map, and the current file is merged into it, so a re-apply cannot
+ * start from a stale snapshot and overwrite an edge an older generation is
+ * still writing. The newest in-memory edge wins over the file.
+ */
+function lineageGraphFor(file) {
+  let graph = LINEAGE_GRAPHS.get(file)
+  if (graph === undefined) {
+    graph = new Map()
+    LINEAGE_GRAPHS.set(file, graph)
+  }
+  for (const [child, parent] of readLineage(file)) {
+    if (!graph.has(child)) graph.set(child, parent)
+  }
+  return graph
+}
+
+/**
+ * Whether a failed `rename` is one of the platform refusals to replace an
+ * existing destination that the direct-write fallback can handle. Any other
+ * error (missing permission, read-only mount, I/O failure) must keep the old
+ * file intact instead of truncating it.
+ */
+export function isReplaceFallback(error) {
+  const code = error !== null && typeof error === 'object' ? error.code : undefined
+  return code === 'EEXIST' || code === 'EPERM' || code === 'EBUSY'
+}
+
+/**
  * Persist the graph atomically. A failure is reported to the caller but never
  * thrown into a model request or a fork. The Windows fallback keeps the bytes
  * when replacing an existing destination is refused.
@@ -215,7 +269,11 @@ export async function writeLineage(file, graph) {
     await writeFile(temp, text, { mode: 0o600 })
     try {
       await rename(temp, file)
-    } catch {
+    } catch (error) {
+      // Only a replacement refusal gets the direct overwrite; anything else
+      // propagates to the outer catch, which removes the temp file and leaves
+      // the previous graph on disk untouched.
+      if (!isReplaceFallback(error)) throw error
       await writeFile(file, text, { mode: 0o600 })
       try { await unlink(temp) } catch { /* the temporary file is best-effort */ }
     }
@@ -245,6 +303,30 @@ export function lineageParentOf(graph, id) {
     moved = true
     current = next
     visited.add(next)
+  }
+  return moved ? current : undefined
+}
+
+/**
+ * Walk both parent kinds to the provider-facing lineage root: a recorded fork
+ * edge first, then a seeded subagent's `parentSession`, alternating until
+ * neither moves. A single pass of each is not enough: a fork of a seeded child
+ * whose direct parent is itself a recorded fork must keep walking after the
+ * seeded hop. Both hops bound the walk and a shared `visited` set makes a
+ * corrupt mixed cycle stop at the last reached id. Undefined when the start
+ * has no lineage at all, so callers keep the session's own id.
+ */
+export function lineageRootFor(sessions, graph, id) {
+  if (typeof id !== 'string' || id === '') return undefined
+  let current = id
+  let moved = false
+  const visited = new Set([id])
+  for (let depth = 0; depth < MAX_LINEAGE_DEPTH; depth += 1) {
+    const next = lineageParentOf(graph, current) ?? seededRootFor(sessions, current)
+    if (next === undefined || next === current || visited.has(next)) break
+    moved = true
+    visited.add(next)
+    current = next
   }
   return moved ? current : undefined
 }
@@ -297,7 +379,19 @@ export function installForkLineage(controller, graph, persist) {
   }
   const restore = () => {
     try {
-      if (controller.fork !== fork) return
+      // A Cordis traceable service proxy wraps every function-valued property
+      // in a fresh method proxy on access, so `controller.fork !== fork` is
+      // always true there. Read the own descriptor instead: it names the
+      // wrapper this install actually defined (or undefined when a later
+      // owner replaced it), and it is what an own-property restore must see.
+      const descriptor = Object.getOwnPropertyDescriptor(controller, 'fork')
+      if (descriptor?.value !== fork) {
+        // Another plugin replaced the wrapper. Drop this state so a later
+        // install wraps the replacement instead of retargeting a wrapper that
+        // is no longer in the call path.
+        try { delete controller[FORK_PATCH] } catch { /* a sealed controller keeps its state */ }
+        return
+      }
       // Restore the exact own descriptor when the method was an own property;
       // otherwise delete the wrapper so the prototype method is visible again.
       if (ownDescriptor !== undefined) Object.defineProperty(controller, 'fork', ownDescriptor)
@@ -335,6 +429,10 @@ export function installForkLineage(controller, graph, persist) {
 export function rewriteOptions(options, prefixes, resolveRoot) {
   try {
     if (options === null || typeof options !== 'object') return options
+    // `prepareCall` and `stream` are both wrapped, and an adapter whose
+    // prepareCall delegates to this.stream would run the replacement twice.
+    // Mark the copy so the inner layer leaves it alone.
+    if (REWRITTEN_OPTIONS.has(options)) return options
     const current = options.sessionId
     if (current === undefined || current === null) return options
     const text = String(current)
@@ -345,7 +443,9 @@ export function rewriteOptions(options, prefixes, resolveRoot) {
     }
     const bare = stripPrefix(chosen, prefixes)
     if (bare === text) return options
-    return { ...options, sessionId: bare }
+    const rewritten = { ...options, sessionId: bare }
+    REWRITTEN_OPTIONS.add(rewritten)
+    return rewritten
   } catch {
     return options
   }
@@ -365,39 +465,65 @@ function tagTitlePurpose(request, headers, next) {
   return prepared
 }
 
+/** Whether this provider route must keep the stored id for in-process consumers. */
+function isExcludedProvider(state, provider) {
+  return typeof provider === 'string' && state.excluded.has(provider)
+}
+
 /** Wrap one `PreparedAdapterCall` so its stream entry point sees the bare id. */
 function wrapPrepared(prepared, state) {
   if (prepared === null || typeof prepared !== 'object' || typeof prepared.stream !== 'function') return prepared
   return {
     ...prepared,
-    stream: (options) => prepared.stream(rewriteOptions(options, state.prefixes, state.resolveRoot)),
+    stream: (options) => isExcludedProvider(state, options?.provider)
+      ? prepared.stream(options)
+      : prepared.stream(rewriteOptions(options, state.prefixes, state.resolveRoot)),
   }
 }
 
-/** Wrap one adapter instance in place. Returns false when the adapter refuses it. */
-function patchAdapter(adapter, prefixes, resolveRoot, patched) {
-  if (adapter === null || (typeof adapter !== 'object' && typeof adapter !== 'function')) return false
+/**
+ * Wrap one adapter instance in place and return its generation-scoped
+ * disposer. Undefined when the adapter refuses the wrapper. A re-apply shares
+ * one wrapper and retargets it; the generation token makes every older
+ * cleanup inert, so an overlapping old instance cannot restore the original
+ * over a newer one.
+ */
+function patchAdapter(adapter, prefixes, resolveRoot, excluded) {
+  if (adapter === null || (typeof adapter !== 'object' && typeof adapter !== 'function')) return undefined
   const existing = adapter[PATCH]
   if (existing !== undefined) {
     // A config change re-applies the plugin; keep one wrapper and retarget it.
     existing.prefixes = prefixes
     existing.resolveRoot = resolveRoot
-    patched.add(adapter)
-    return true
+    existing.excluded = excluded
+    const token = Symbol('plain-session-id/adapter-generation')
+    existing.token = token
+    return () => {
+      if (existing.token !== token) return
+      existing.restore?.()
+    }
   }
-  const state = { prefixes, resolveRoot, restore: undefined }
+  const state = {
+    prefixes,
+    resolveRoot,
+    excluded,
+    token: Symbol('plain-session-id/adapter-generation'),
+    restore: undefined,
+  }
   const hadPrepare = Object.prototype.hasOwnProperty.call(adapter, 'prepareCall')
   const hadStream = Object.prototype.hasOwnProperty.call(adapter, 'stream')
   const originalPrepare = typeof adapter.prepareCall === 'function' ? adapter.prepareCall : undefined
   const originalStream = typeof adapter.stream === 'function' ? adapter.stream : undefined
   const prepareCall = function prepareCall(provider, model, signal) {
     const pending = originalPrepare.call(this, provider, model, signal)
+    if (isExcludedProvider(state, provider)) return pending
     if (pending !== null && typeof pending === 'object' && typeof pending.then === 'function') {
       return pending.then((prepared) => wrapPrepared(prepared, state))
     }
     return wrapPrepared(pending, state)
   }
   const stream = function stream(options) {
+    if (isExcludedProvider(state, options?.provider)) return originalStream.call(this, options)
     return originalStream.call(this, rewriteOptions(options, state.prefixes, state.resolveRoot))
   }
   try {
@@ -418,7 +544,7 @@ function patchAdapter(adapter, prefixes, resolveRoot, patched) {
     } catch {
       /* a sealed adapter cannot be wrapped at all */
     }
-    return false
+    return undefined
   }
   state.restore = () => {
     try {
@@ -435,8 +561,11 @@ function patchAdapter(adapter, prefixes, resolveRoot, patched) {
       /* an adapter that cannot be restored keeps its wrapper; it is inert without this module */
     }
   }
-  patched.add(adapter)
-  return true
+  const token = state.token
+  return () => {
+    if (state.token !== token) return
+    state.restore()
+  }
 }
 
 /** Every adapter currently registered on the runtime, in registration order. */
@@ -488,22 +617,26 @@ export function apply(ctx, config) {
   const shareForkLineage = resolveShareForkLineage(config)
   // Off keeps the historical path: no session lookups and no resolver call.
   const seeded = (target) => shareSeededRoot ? rootSessionId(ctx.sessions, target) : target
-  const graph = shareForkLineage ? new Map() : undefined
-  let lineageFile
+  const excludedProviders = resolveExcludedProviders(config)
+  const lineageFile = shareForkLineage ? configuredLineagePath(ctx, config) : undefined
+  // Re-applies share one in-memory graph per file, so a fresh config cannot
+  // load a stale snapshot over edges another generation is still writing.
+  const graph = shareForkLineage ? lineageGraphFor(lineageFile) : undefined
   let persistLineage
   if (shareForkLineage) {
-    lineageFile = configuredLineagePath(ctx, config)
-    const loaded = readLineage(lineageFile)
-    for (const [child, parent] of loaded) graph.set(child, parent)
-    // Writes are serialized per path and snapshot the graph at call time, so
-    // concurrent forks of one generation and a re-apply's newer generation
-    // cannot commit in reverse order and lose an edge. The fork awaits the
-    // chain before resolving; a write failure only warns.
+    // Writes are serialized per path and merge the file into the live graph at
+    // write time, so concurrent forks and overlapping generations cannot
+    // commit in reverse order or drop an edge recorded since the last apply.
+    // The fork awaits the chain before resolving; a write failure only warns.
     persistLineage = () => {
-      const snapshot = new Map(graph)
       const previous = WRITE_QUEUES.get(lineageFile) ?? Promise.resolve()
       const next = previous
-        .then(() => writeLineage(lineageFile, snapshot))
+        .then(() => {
+          for (const [child, parent] of readLineage(lineageFile)) {
+            if (!graph.has(child)) graph.set(child, parent)
+          }
+          return writeLineage(lineageFile, new Map(graph))
+        })
         .then((written) => {
           if (written) return
           try {
@@ -516,22 +649,31 @@ export function apply(ctx, config) {
           /* writeLineage reports failure; never reject the fork */
         })
       WRITE_QUEUES.set(lineageFile, next)
+      // Drop the settled tail so repeated forks do not grow the queue map.
+      const settle = () => {
+        if (WRITE_QUEUES.get(lineageFile) === next) WRITE_QUEUES.delete(lineageFile)
+      }
+      next.then(settle, settle)
       return next
     }
   }
   // A mapped fork reuses its lineage's provider id for ordinary turns. An
   // auxiliary call with a purpose uses the fork's own id instead, so a title
   // or token-count request cannot pollute the lineage's cache entry. An
-  // unmapped session keeps the legacy seeded-root behavior.
+  // unmapped seeded child keeps the legacy seeded-root behavior.
   const resolveRoot = shareSeededRoot || shareForkLineage
     ? (id, purpose) => {
-        const owner = shareForkLineage ? lineageParentOf(graph, id) : undefined
+        if (!shareForkLineage) return seeded(id)
+        if (!shareSeededRoot) {
+          if (purpose !== undefined) return id
+          return lineageParentOf(graph, id) ?? id
+        }
         if (purpose !== undefined) {
-          if (owner !== undefined) return id
+          if (graph.has(id)) return id
           return seeded(id)
         }
-        if (owner !== undefined) return seeded(owner)
-        return seeded(id)
+        const root = lineageRootFor(ctx.sessions, graph, id)
+        return root === undefined ? seeded(id) : root
       }
     : undefined
 
@@ -555,10 +697,18 @@ export function apply(ctx, config) {
     }
   }
 
-  const patched = new Set()
+  const patched = new Map()
   const patchAll = () => {
     try {
-      for (const adapter of registeredAdapters(ctx.llm)) patchAdapter(adapter, prefixes, resolveRoot, patched)
+      for (const adapter of registeredAdapters(ctx.llm)) {
+        // Keep one wrapper and one generation per adapter while this apply is
+        // live. A later apply starts with an empty map and retargets the
+        // shared wrapper; re-patching per request would rotate the token and
+        // could make this generation's cleanup inert.
+        if (patched.has(adapter) && adapter[PATCH] !== undefined) continue
+        const dispose = patchAdapter(adapter, prefixes, resolveRoot, excludedProviders)
+        if (typeof dispose === 'function') patched.set(adapter, dispose)
+      }
     } catch {
       /* never let adapter discovery break a model call */
     }
@@ -566,9 +716,9 @@ export function apply(ctx, config) {
   ctx.effect(() => {
     patchAll()
     return () => {
-      for (const adapter of patched) {
+      for (const dispose of patched.values()) {
         try {
-          adapter[PATCH]?.restore?.()
+          dispose()
         } catch {
           /* disposal keeps going for the remaining adapters */
         }

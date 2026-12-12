@@ -1,6 +1,6 @@
 {
   "meta": {
     "title": "会话 ID 去前缀",
-    "description": "发送给模型提供方的会话 ID 去掉 DSH 的 session- 前缀；默认让 seeded subagent 和所有 fork 复用其谱系的 prompt-cache key。对所有提供方生效。"
+    "description": "发送给模型提供方的会话 ID 去掉 DSH 的 session- 前缀；默认让 seeded subagent 和对话分支复用其谱系的 prompt-cache key。对 exclude-providers 之外的所有提供方路由生效。"
   }
 }
