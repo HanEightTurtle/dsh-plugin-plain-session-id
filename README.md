@@ -46,7 +46,8 @@ update flow.
 ## Use
 
 Enable **Plain session id** in **Plugins**. It applies to every LLM provider; the
-next request in each session uses the bare id. No restart is needed, and
+next request in each session uses its bare id, or its lineage's id when
+`share-seeded-root` or `share-fork-lineage` applies. No restart is needed, and
 disabling the bundle restores the prefixed value for later requests.
 
 ## What changes
@@ -89,7 +90,8 @@ With the option on, a seeded child's session-affinity headers and
 `prompt_cache_key` carry the prefix-free lineage id (the root of a seeded chain,
 or the direct parent when that parent is not seeded), so the provider can reuse
 the parent's cached prefix. The session id DSH stores, displays, and resumes is
-still the child's own id, and the plugin persists nothing.
+still the child's own id, and the seeded-root walk keeps no state of its own
+(the fork-lineage graph is separate and controlled by `share-fork-lineage`).
 
 A cache hit additionally requires:
 
