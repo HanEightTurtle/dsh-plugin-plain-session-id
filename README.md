@@ -84,7 +84,8 @@ disabling the bundle restores the prefixed value for later requests.
 - With `share-fork-lineage` on (the default), every fork child sends the
   prefix-free id of its lineage. Header-encoded side/rewind forks read their
   source from the session header; ordinary forks record their immediate source
-  in the local graph. No Session log is modified.
+  and any live header-encoded intermediate fork ancestry in the local graph. No
+  Session log is modified.
 - Auxiliary calls with a `purpose` (for example `session-title`) of a mapped
   fork use the fork's own id, so they cannot pollute the lineage's cache entry.
   An unmapped session keeps the legacy seeded-root behavior.
@@ -150,12 +151,15 @@ forks in the local graph as:
 childSessionId -> immediate sourceSessionId
 ```
 
-It stores only the direct edge, not a resolved final owner, and skips the write
-when the child's header already records the source. The adapter resolver
-alternates between recorded fork edges, header-encoded fork parents, and seeded
-`parentSession` hops until none moves, so a fork of a seeded subagent keeps
-walking through the subagent's parent when that parent is itself a recorded
-fork. The graph is a plugin-owned file, not a Session event.
+It stores immediate edges only, not a resolved final owner. A child whose header
+already records the source skips the write; an ordinary fork also records the
+source's live header-encoded ancestry edges that are not already in the graph,
+so the child keeps its lineage after an intermediate side or rewind fork is no
+longer loaded. The adapter resolver alternates between recorded fork edges,
+header-encoded fork parents, and seeded `parentSession` hops until none moves,
+so a fork of a seeded subagent keeps walking through the subagent's parent when
+that parent is itself a recorded fork. The graph is a plugin-owned file, not a
+Session event.
 
 - Default path: `$DSH_HOME/state/plain-session-id/fork-lineage.json`, resolved
   through the Host's `dshPath('state', ...)` helper.
@@ -193,6 +197,10 @@ Caveats:
   subagent's own id when its seeded ancestors are not live. Ordinary forks of a
   normal session are unaffected because the graph answers without loading the
   source.
+- An ordinary fork captures intermediate header-encoded ancestry only while
+  those ancestors are live when the fork runs. If the source is already cold
+  and its session header is not loaded, that parent link stays unknown until
+  the source is loaded or the edge is present in the graph.
 
 ### Migrate the lineage graph from 0.4.0 or earlier
 
@@ -254,6 +262,12 @@ See [Reuse the parent's cache for every fork](#reuse-the-parents-cache-for-every
 
 ## Development
 
+The `0.4.2` release keeps the prepared call's `model` metadata for class-based
+adapters, preserves another plugin's adapter wrapper on cleanup while making the
+old wrapper inert, records live header-encoded fork ancestry when an ordinary
+fork is recorded so a cold intermediate fork keeps its lineage, and corrects the
+manual title verification note for DSH's default `first-prompt` provider.
+
 The `0.4.1` release adapts to DSH `0.3`'s `prepareCall`-returned prepared
 streams (leaving the adapter's own `stream` method untouched), resolves side
 and rewind fork lineage directly from live session headers while recording
@@ -289,10 +303,15 @@ node --test test/*.mjs
 Quick manual check for the infrastructure: complete a turn in a normal session,
 click **Branch into a new conversation**, then send one message in the child and
 inspect the provider request log. The child's session-affinity headers and
-`prompt_cache_key` should carry the parent's prefix-free id, while the child's
-session title call should carry the child's own id. The native branch action is
-the same `sessionController.fork` path a future sidebar UI would use; no sidebar
-plugin is needed to exercise the cache lineage.
+`prompt_cache_key` should carry the parent's prefix-free id. DSH's default
+`first-prompt` title provider skips seeded sessions, so a fork child does not
+schedule an automatic session-title request; to verify that path, explicitly
+refresh the child's title (for example `ctx.sessionTitle.refresh(session)`) or
+switch the profile to the `all-prompts` title provider
+(`@deepseek-ai/dsh-session-title-all-prompts-llm`), then confirm the title
+request carries the child's own id. The native branch action is the same
+`sessionController.fork` path a future sidebar UI would use; no sidebar plugin
+is needed to exercise the cache lineage.
 
 ## Implementation
 
@@ -301,6 +320,11 @@ The plugin wraps each registered adapter's `prepareCall` dispatch and rewrites
 call is dispatched through `prepareCall` and its returned
 `PreparedAdapterCall.stream`, so the adapter's own `stream` method stays
 untouched; new adapters are picked up from `llm/adapters-updated`. The
+prepared-call wrapper explicitly keeps the interface's `model` field, so a
+class instance exposing it through a prototype getter keeps its metadata, and
+the cleanup compares the adapter's own `prepareCall` descriptor with the
+wrapper it installed: a foreign wrapper is kept and the old wrapper becomes
+inert instead of being overwritten. The
 `llm/stream` waterfall, request logs, billing, and session title keep seeing the
 original request object. A route in `exclude-providers` keeps its stored id.
 The `llm-pi-ai/request-headers` waterfall adds the `x-dsh-request-purpose:
@@ -309,9 +333,10 @@ reading prompt text.
 
 When `share-fork-lineage` is on, the plugin optionally injects
 `sessionController` and wraps its `fork` method with a Symbol-marked wrapper. The
-wrapper records an ordinary fork's direct source in memory and awaits a
-serialized atomic write before resolving; a rejected fork records nothing, and
-a child whose header already records its source skips the write. Cleanup
+wrapper records an ordinary fork's direct source plus any live header-encoded
+ancestry of that source in memory and awaits a serialized atomic write before
+resolving; a rejected fork records nothing, and a child whose header already
+records its source skips the write. Cleanup
 compares the controller's own `fork` descriptor with the wrapper it installed,
 because a Cordis traceable proxy returns a fresh method proxy on every read.
 Re-applies share one in-memory graph per file and merge the file at write time,

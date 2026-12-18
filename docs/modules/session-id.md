@@ -26,8 +26,8 @@ This module defines how the provider-facing session id is chosen: prefix strippi
 
 ## Adapter rewrite mechanics
 
-- The plugin wraps each registered adapter's `prepareCall` dispatch and its returned prepared stream; the adapter's own `stream` method stays untouched, and new adapters are picked up from `llm/adapters-updated`. The `llm/stream` waterfall, request logs, billing and session title still receive the original request object.
-- With `share-fork-lineage` on, side and rewind headers (`isSeeded` with `origin: 'side'` or `'rewind'` and `parentSession`) resolve directly, and the `sessionController.fork` wrapper records ordinary fork children whose header does not encode the source before resolving; a rejected fork records nothing, and a header-covered child skips the write. Wrappers are retargeted when the prefix list or options change and removed when the bundle is disabled.
+- The plugin wraps each registered adapter's `prepareCall` dispatch and its returned prepared stream, explicitly preserving the prepared call's `model` field (including a prototype getter) alongside `stream`; the adapter's own `stream` method stays untouched, and new adapters are picked up from `llm/adapters-updated`. Cleanup restores only the `prepareCall` wrapper this install owns; a foreign wrapper is kept and this module's old wrapper becomes inert. The `llm/stream` waterfall, request logs, billing and session title still receive the original request object.
+- With `share-fork-lineage` on, side and rewind headers (`isSeeded` with `origin: 'side'` or `'rewind'` and `parentSession`) resolve directly, and the `sessionController.fork` wrapper records ordinary fork children whose header does not encode the source before resolving, also storing the source's live header-encoded ancestry edges not yet in the graph; a rejected fork records nothing, and a header-covered child skips the write. Wrappers are retargeted when the prefix list or options change and removed when the bundle is disabled.
 - With `share-seeded-root` on, the rewrite walks the recorded fork graph, header-encoded fork parents and seeded `header.parentSession` through `ctx.sessions.get` until none moves; with fork-lineage off only the seeded walk runs.
 - The plugin adds `x-dsh-request-purpose: session-title` on the `llm-pi-ai/request-headers` waterfall for title calls; the CPA custom-header plugin reads the tag for classification and strips it before upstream, so it never leaves the DSH-to-proxy hop.
 
@@ -40,5 +40,5 @@ This module defines how the provider-facing session id is chosen: prefix strippi
 
 ## Verification
 
-- `test/plain-session-id.test.mjs` covers prefix stripping, case-insensitivity, empty list fallback, exclusion routes, single rewrite, seeded/fork lineage resolution, auxiliary-call purpose, missing/live ancestors, cycles, graph persistence and cleanup/HMR behavior.
+- `test/plain-session-id.test.mjs` covers prefix stripping, case-insensitivity, empty list fallback, exclusion routes, single rewrite, async/class-instance prepared calls, foreign adapter wrapper preservation, seeded/fork lineage resolution, cold intermediate header ancestry, auxiliary-call purpose, missing/live ancestors, cycles, graph persistence and cleanup/HMR behavior.
 - Changing resolution rules or defaults updates this file, [README.md](../../README.md) and tests.

@@ -23,10 +23,11 @@
  * child. DSH 0.3 records `parentSession` with `isSeeded` on side and rewind
  * session headers; the plugin reads that header directly and wraps
  * `sessionController.fork` only for children whose header cannot carry the
- * source (ordinary branches), storing those immediate edges in a local
- * plugin-owned file rather than a Session mutation. A failed write never fails
- * the fork. The adapter resolver alternates between the graph, header lineage
- * and seeded subagent headers until none moves. A provider route listed in
+ * source (ordinary branches), storing those immediate edges plus any visible
+ * header-encoded intermediate fork ancestors in a local plugin-owned file
+ * rather than a Session mutation. A failed write never fails the fork. The
+ * adapter resolver alternates between the graph, header lineage and seeded
+ * subagent headers until none moves. A provider route listed in
  * `exclude-providers` keeps its stored id for in-process request extensions.
  */
 
@@ -458,6 +459,20 @@ export function installForkLineage(controller, graph, persist, sessions) {
           && childHeader.parentSession === source
         if (!headerCovers) {
           state.graph.set(child, source)
+          // An intermediate side/rewind/ordinary fork is only resolvable from
+          // its live header. Record that visible ancestry now, while it is
+          // live, so a later ordinary fork does not lose its lineage when the
+          // intermediate fork is no longer in memory.
+          let current = source
+          const seen = new Set([child, source])
+          for (let depth = 0; depth < MAX_LINEAGE_DEPTH; depth += 1) {
+            if (state.graph.has(current)) break
+            const parent = headerForkParent(state.sessions, current)
+            if (parent === undefined || parent === current || seen.has(parent)) break
+            state.graph.set(current, parent)
+            seen.add(current)
+            current = parent
+          }
           if (typeof state.persist === 'function') await state.persist()
         }
       }
@@ -557,7 +572,10 @@ function isExcludedProvider(state, provider) {
 function wrapPrepared(prepared, state) {
   if (prepared === null || typeof prepared !== 'object' || typeof prepared.stream !== 'function') return prepared
   return {
-    ...prepared,
+    // DSH's PreparedAdapterCall interface is exactly `model` + `stream`.
+    // Read `model` explicitly: a class instance may expose it through a
+    // prototype getter that an object spread would drop.
+    model: prepared.model,
     stream: (options) => isExcludedProvider(state, options?.provider)
       ? prepared.stream(options)
       : prepared.stream(rewriteOptions(options, state.prefixes, state.resolveRoot)),
@@ -581,6 +599,7 @@ function patchAdapter(adapter, prefixes, resolveRoot, excluded) {
     existing.prefixes = prefixes
     existing.resolveRoot = resolveRoot
     existing.excluded = excluded
+    existing.active = true
     const token = Symbol('plain-session-id/adapter-generation')
     existing.token = token
     return () => {
@@ -592,15 +611,17 @@ function patchAdapter(adapter, prefixes, resolveRoot, excluded) {
     prefixes,
     resolveRoot,
     excluded,
+    active: true,
     token: Symbol('plain-session-id/adapter-generation'),
     restore: undefined,
   }
   const hadPrepare = Object.prototype.hasOwnProperty.call(adapter, 'prepareCall')
   const originalPrepare = typeof adapter.prepareCall === 'function' ? adapter.prepareCall : undefined
   if (originalPrepare === undefined) return undefined
+  const ownDescriptor = hadPrepare ? Object.getOwnPropertyDescriptor(adapter, 'prepareCall') : undefined
   const prepareCall = function prepareCall(provider, model, signal) {
     const pending = originalPrepare.call(this, provider, model, signal)
-    if (isExcludedProvider(state, provider)) return pending
+    if (!state.active || isExcludedProvider(state, provider)) return pending
     if (pending !== null && typeof pending === 'object' && typeof pending.then === 'function') {
       return pending.then((prepared) => wrapPrepared(prepared, state))
     }
@@ -621,7 +642,17 @@ function patchAdapter(adapter, prefixes, resolveRoot, excluded) {
   }
   state.restore = () => {
     try {
-      if (hadPrepare) adapter.prepareCall = originalPrepare
+      // A later plugin may have wrapped or replaced our prepareCall. Only the
+      // install whose wrapper is still the current own method may restore it;
+      // otherwise keep the foreign wrapper and make our old closure inert.
+      const descriptor = Object.getOwnPropertyDescriptor(adapter, 'prepareCall')
+      if (descriptor?.value !== prepareCall) {
+        state.active = false
+        try { delete adapter[PATCH] } catch { /* a sealed adapter keeps its marker */ }
+        return
+      }
+      state.active = false
+      if (ownDescriptor !== undefined) Object.defineProperty(adapter, 'prepareCall', ownDescriptor)
       else delete adapter.prepareCall
       delete adapter[PATCH]
     } catch {

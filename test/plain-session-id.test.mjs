@@ -212,6 +212,35 @@ test('prepareCall dispatch sees the bare id and the stream stays untouched', asy
   assert.equal(original.sessionId, 'session-8f88ffa9-0000-4000-8000-000000000000')
 })
 
+test('an async prepareCall class instance keeps its model and rewrites its stream', async () => {
+  const calls = []
+  class PreparedCall {
+    get model() {
+      return { provider: 'cpa', id: 'deepseek-flash', name: 'DeepSeek' }
+    }
+
+    async *stream(options) {
+      calls.push(options)
+      yield { type: 'done' }
+    }
+  }
+  const adapter = {
+    async prepareCall() {
+      return new PreparedCall()
+    },
+  }
+  apply(fakeContext(fakeLlm(adapter)), {})
+
+  const prepared = await adapter.prepareCall('cpa', 'deepseek-flash')
+  assert.deepEqual(prepared.model, { provider: 'cpa', id: 'deepseek-flash', name: 'DeepSeek' })
+  for await (const _chunk of prepared.stream({ sessionId: 'session-abc', model: 'm' })) {
+    // drain the stream
+  }
+  assert.equal(calls.length, 1)
+  assert.equal(calls[0].sessionId, 'abc')
+  assert.equal(calls[0].model, 'm')
+})
+
 test('adapter stream stays unpatched while prepareCall dispatch rewrites', () => {
   const calls = []
   const adapter = makeAdapter(calls)
@@ -819,6 +848,34 @@ test('an older adapter generation cannot restore over a newer one', () => {
   assert.equal(adapter.prepareCall, originalPrepare)
 })
 
+test('a foreign adapter wrapper is kept and a later install recovers', () => {
+  const calls = []
+  const adapter = makeAdapter(calls)
+  const ctx1 = fakeContext(fakeLlm(adapter))
+  apply(ctx1, {})
+  const ours = adapter.prepareCall
+  const foreign = function foreignPrepare(provider, model, signal) {
+    return ours.call(this, provider, model, signal)
+  }
+  adapter.prepareCall = foreign
+
+  ctx1.dispose()
+  assert.equal(adapter.prepareCall, foreign)
+  dispatch(adapter, { sessionId: 'session-abc' })
+  assert.equal(calls.at(-1).sessionId, 'session-abc')
+
+  const ctx2 = fakeContext(fakeLlm(adapter))
+  apply(ctx2, {})
+  assert.notEqual(adapter.prepareCall, foreign)
+  dispatch(adapter, { sessionId: 'session-abc' })
+  assert.equal(calls.at(-1).sessionId, 'abc')
+
+  ctx2.dispose()
+  assert.equal(adapter.prepareCall, foreign)
+  dispatch(adapter, { sessionId: 'session-abc' })
+  assert.equal(calls.at(-1).sessionId, 'session-abc')
+})
+
 test('a re-apply keeps edges recorded before the file was replaced', async (t) => {
   const calls = []
   const adapter = makeAdapter(calls)
@@ -935,6 +992,53 @@ test('a side fork whose header records its source skips the graph write', async 
   dispatch(adapter, { sessionId: 'session-side' })
   assert.equal(calls[0].sessionId, 'main')
   ctx.dispose()
+})
+
+test('an ordinary fork records the visible header ancestry of its source', async (t) => {
+  const calls = []
+  const adapter = makeAdapter(calls)
+  const file = tempLineage(t, {})
+  const live = new Map([
+    ['session-A', { header: header('session-A') }],
+    ['session-B', { header: header('session-B', { isSeeded: true, origin: 'side', parentSession: 'session-A' }) }],
+    ['session-C', { header: header('session-C', { isSeeded: true }) }],
+  ])
+  const sessions = {
+    get: (id) => live.get(id),
+    list: () => [...live.values()],
+  }
+  const controller = { async fork() { return { sessionId: 'session-C' } } }
+  const ctx = fakeContext(
+    fakeLlm(adapter),
+    sessions,
+    new Map([['sessionController', controller]]),
+  )
+  apply(ctx, { 'fork-lineage-path': file })
+
+  await controller.fork({ sessionId: 'session-B' })
+  assert.deepEqual(JSON.parse(readFileSync(file, 'utf8')).edges, {
+    'session-C': 'session-B',
+    'session-B': 'session-A',
+  })
+
+  // The intermediate side fork is cold now; the recorded edge still resolves C.
+  live.delete('session-B')
+  live.delete('session-A')
+  const prepared = await adapter.prepareCall('cpa', 'deepseek-flash')
+  prepared.stream({ sessionId: 'session-C' })
+  assert.equal(calls.at(-1).sessionId, 'A')
+  dispatch(adapter, { sessionId: 'session-C', purpose: 'session-title' })
+  assert.equal(calls.at(-1).sessionId, 'C')
+  ctx.dispose()
+
+  // A fresh start with the persisted graph and every ancestor cold still resolves.
+  const coldCalls = []
+  const coldAdapter = makeAdapter(coldCalls)
+  const coldCtx = fakeContext(fakeLlm(coldAdapter), { get: () => undefined })
+  apply(coldCtx, { 'fork-lineage-path': file })
+  dispatch(coldAdapter, { sessionId: 'session-C' })
+  assert.equal(coldCalls[0].sessionId, 'A')
+  coldCtx.dispose()
 })
 
 test('share-fork-lineage resolves a fork of a seeded child to the fork root', (t) => {
