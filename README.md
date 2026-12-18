@@ -23,6 +23,10 @@ Installing this bundle keeps the id bare on the wire instead of only at the CPA
 rewrite point, so the provider sees a native value in both the session headers
 and `prompt_cache_key`. Either side can be used without the other.
 
+## Documentation
+
+Current state, architecture, module and code constraints are in [docs/README.md](docs/README.md); flow splitting, the issue bucket and the two questions are in [docs/project.md](docs/project.md#flows-and-issue-bucket). Local profile details and cross-project maintenance stay in the ignored `AGENTS.md` and `.local/`; session scripts and drafts go in the ignored `temp/<session ID or title>/`.
+
 ## Install
 
 From **Plugins → Add plugin** in DSH, or with `plugin_manager`'s
@@ -43,7 +47,10 @@ call `plugin_manager`'s `updateBundle` with the same repository pinned to the ne
 commit.
 
 The same bundle is published on npm, so a registry install also gives the
-Plugins page a version list to update from. Available versions:
+Plugins page a version list to update from. It declares
+`engines.dsh` `>=0.2.2-rc.5 <0.4.0` and is verified on `0.2.2-rc.5` and
+`0.3.0-rc.3`; the Node.js requirement follows the running DSH. Available
+versions:
 
 ```sh
 npm view dsh-plugin-plain-session-id version
@@ -218,6 +225,12 @@ vice versa. Set both to `false` to keep every session on its own provider id.
 See [Reuse the parent's cache for every fork](#reuse-the-parents-cache-for-every-fork).
 
 ## Development
+
+The `0.3.4` release declares `engines.dsh` `>=0.2.2-rc.5 <0.4.0`, covering DSH
+`0.2.2-rc.5` and `0.3.0-rc.3` while keeping `0.3.x` prereleases eligible. It is
+a transitional release that keeps DSH `0.2.x` support; later releases require
+DSH `0.3.x`. It has no runtime changes over `0.3.3`, so a local linked profile
+picks it up after a DSH restart.
 
 The `0.3.3` release is the first one published by CI through npm's trusted
 publisher, with a signed provenance attestation; it has no runtime changes over
