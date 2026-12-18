@@ -11,8 +11,8 @@ The plugin has no UI of its own. It does not change the stored, displayed or res
 
 ## Current state and host baseline
 
-- Package version: `0.3.4` (`package.json`); runtime code exports no version.
-- DSH baseline: `engines.dsh` is `>=0.2.2-rc.5 <0.4.0`; verified on `0.2.2-rc.5` and `0.3.0-rc.3`. The runtime code uses no `@deepseek-ai/dsh*` peer imports; the Node.js requirement follows the running DSH (`>=24.9.0` at `0.2.2-rc.5`, `^24.22.3 || >=26.13.1` at `0.3.0-rc.3`).
+- Package version: `0.4.0` (`package.json`); runtime code exports no version.
+- DSH baseline: `engines.dsh` is `^0.3.0-rc.3` (DSH 0.3.x starting at `0.3.0-rc.3`); verified on `0.3.0-rc.3`. DSH `0.2.x` is no longer supported. The runtime code uses no `@deepseek-ai/dsh*` peer imports; the Node.js requirement follows the running DSH (`^24.22.3 || >=26.13.1` at `0.3.0-rc.3`).
 - Optional companion relation: it is the DSH-side companion of `cpa-plugins-custom-header`; either side works without the other. Installing this bundle keeps the id bare on the wire instead of only at the CPA rewrite point.
 - Published on npm with tag-triggered CI (`publish.yml`, trusted publishing / OIDC, provenance); no npm token in the repository or Actions secrets.
 

@@ -48,9 +48,9 @@ commit.
 
 The same bundle is published on npm, so a registry install also gives the
 Plugins page a version list to update from. It declares
-`engines.dsh` `>=0.2.2-rc.5 <0.4.0` and is verified on `0.2.2-rc.5` and
-`0.3.0-rc.3`; the Node.js requirement follows the running DSH. Available
-versions:
+`engines.dsh` `^0.3.0-rc.3` and is verified on `0.3.0-rc.3`; DSH `0.2.x` is no
+longer supported from `0.4.0` (use `0.3.4` for the transitional `0.2.x` support).
+The Node.js requirement follows the running DSH. Available versions:
 
 ```sh
 npm view dsh-plugin-plain-session-id version
@@ -225,6 +225,10 @@ vice versa. Set both to `false` to keep every session on its own provider id.
 See [Reuse the parent's cache for every fork](#reuse-the-parents-cache-for-every-fork).
 
 ## Development
+
+The `0.4.0` release narrows `engines.dsh` to `^0.3.0-rc.3`, dropping DSH `0.2.x`
+support; `0.3.4` was the transitional release that still accepted both `0.2.x`
+and `0.3.x`. It has no runtime changes over `0.3.4`.
 
 The `0.3.4` release declares `engines.dsh` `>=0.2.2-rc.5 <0.4.0`, covering DSH
 `0.2.2-rc.5` and `0.3.0-rc.3` while keeping `0.3.x` prereleases eligible. It is
