@@ -7,29 +7,34 @@
  * leading prefix from the value each adapter receives, so every one of those
  * places carries the same prefix-free id.
  *
- * The seam has no request hook that may rewrite the frozen call options, so the
- * plugin wraps the registered adapter's `prepareCall` dispatch instead: the
- * `llm/stream` waterfall (session title, billing, request logs) still observes
- * the original request object, and only the adapter sees the replaced value.
+ * The agent loop's request object is deep-frozen and no request hook may
+ * replace it, so the plugin wraps the registered adapter's `prepareCall`
+ * dispatch instead. DSH 0.3 dispatches every model call through that call and
+ * its returned `PreparedAdapterCall.stream`, so the adapter's bare `stream`
+ * method stays untouched. The `llm/stream` waterfall (session title, billing,
+ * request logs) still observes the original request object, and only the
+ * adapter sees the replaced value.
  *
  * The default-on `share-seeded-root` mode additionally points a seeded subagent
  * child's provider-facing id at its topmost ancestor, so a soft-forked child
  * reuses the parent's prompt-cache lineage. DSH's stored id is never changed.
  *
- * The default-on `share-fork-lineage` mode extends the same idea to every
- * `sessionController.fork` child. The plugin wraps the Session controller's
- * `fork` dispatch and records each child's immediate source; the adapter
- * resolver alternates between that graph and the seeded-root walk until
- * neither moves. The graph is a local plugin-owned file, not a Session
- * mutation, and a failed write never fails the fork. A provider route listed
- * in `exclude-providers` keeps its stored id for in-process request extensions.
+ * The default-on `share-fork-lineage` mode extends the same idea to every fork
+ * child. DSH 0.3 records `parentSession` with `isSeeded` on side and rewind
+ * session headers; the plugin reads that header directly and wraps
+ * `sessionController.fork` only for children whose header cannot carry the
+ * source (ordinary branches), storing those immediate edges in a local
+ * plugin-owned file rather than a Session mutation. A failed write never fails
+ * the fork. The adapter resolver alternates between the graph, header lineage
+ * and seeded subagent headers until none moves. A provider route listed in
+ * `exclude-providers` keeps its stored id for in-process request extensions.
  */
 
 import { existsSync, readFileSync } from 'node:fs'
 import { mkdir, rename, unlink, writeFile } from 'node:fs/promises'
 import { randomUUID } from 'node:crypto'
 import { homedir } from 'node:os'
-import { dirname, join } from 'node:path'
+import { dirname, join, resolve } from 'node:path'
 
 const DEFAULT_PREFIXES = ['session-', 'session_', 'sess-', 'sess_']
 
@@ -57,9 +62,6 @@ const WRITE_QUEUES = new Map()
 
 /** Reuse one in-memory graph per lineage file across re-applies of this module. */
 const LINEAGE_GRAPHS = new Map()
-
-/** Mark a copied options object that this module already rewrote once. */
-const REWRITTEN_OPTIONS = new WeakSet()
 
 export const name = 'plain-session-id'
 
@@ -102,8 +104,8 @@ export function resolveShareSeededRoot(config) {
 /**
  * The fork-lineage mode is on by default and independent of seeded-root:
  * only a literal `false` turns it off, so an absent key, a fresh config, or a
- * non-boolean value keeps the default. With no recorded forks the option has
- * no effect at all.
+ * non-boolean value keeps the default. With no recorded or header-encoded
+ * forks the option has no effect at all.
  */
 export function resolveShareForkLineage(config) {
   if (config === null || typeof config !== 'object') return true
@@ -138,6 +140,30 @@ function lookupSession(sessions, id) {
   } catch {
     return undefined
   }
+}
+
+/** Read a live session header defensively; absent sessions and headers yield undefined. */
+function headerOf(sessions, id) {
+  const header = lookupSession(sessions, id)?.header
+  return header !== null && typeof header === 'object' ? header : undefined
+}
+
+/** Whether the header marks a fork child (side, rewind, or ordinary) rather than a subagent. */
+function isForkHeader(header) {
+  return header.isSeeded === true && header.origin !== 'subagent'
+}
+
+/**
+ * The immediate source encoded in a live fork child's header. DSH records
+ * `parentSession` beside `isSeeded` for side and rewind children (and for
+ * historical ordinary forks); the graph only has to cover children whose
+ * header does not carry that source.
+ */
+function headerForkParent(sessions, id) {
+  const header = headerOf(sessions, id)
+  if (header === undefined || !isForkHeader(header)) return undefined
+  const parent = header.parentSession
+  return typeof parent === 'string' && parent !== '' ? parent : undefined
 }
 
 /** Whether a live session's header marks it as a seeded subagent child. */
@@ -182,14 +208,17 @@ export function rootSessionId(sessions, id) {
   return root === undefined ? id : root
 }
 
-/**
- * Default graph path under the DSH home. `dshHomePath` is the app-boot service;
- * `DSH_HOME` and the OS home are fallbacks for minimal contexts.
- */
-export function defaultLineagePath(ctx) {
+/** Resolve the DSH home from the app-boot helper, with env and OS fallbacks for minimal contexts. */
+function resolveDshHome(ctx) {
   let home
   try {
-    home = ctx?.get?.('dshHomePath')
+    const service = ctx?.get?.('dshHomePath')
+    if (typeof service === 'function') {
+      const resolved = service()
+      if (typeof resolved === 'string' && resolved.trim() !== '') home = resolved
+    } else if (typeof service === 'string' && service.trim() !== '') {
+      home = service
+    }
   } catch {
     home = undefined
   }
@@ -197,7 +226,26 @@ export function defaultLineagePath(ctx) {
   if (typeof home !== 'string' || home.trim() === '') home = join(homedir(), '.dsh')
   if (home === '~') home = homedir()
   else if (home.startsWith('~/') || home.startsWith('~\\')) home = join(homedir(), home.slice(2))
-  return join(home, 'storages', 'plain-session-id', 'fork-lineage.json')
+  return resolve(home)
+}
+
+/**
+ * Default graph path under the DSH home's `state` category. The app-boot
+ * `dshPath` helper owns category routing; `dshHomePath` and the env/OS
+ * fallbacks serve minimal contexts.
+ */
+export function defaultLineagePath(ctx) {
+  const home = resolveDshHome(ctx)
+  try {
+    const service = ctx?.get?.('dshPath')
+    if (typeof service === 'function') {
+      const file = service({ category: 'state', dshHome: home }, 'plain-session-id', 'fork-lineage.json')
+      if (typeof file === 'string' && file.trim() !== '') return file
+    }
+  } catch {
+    /* a minimal context without dshPath falls back to the state category under the resolved home */
+  }
+  return join(home, 'state', 'plain-session-id', 'fork-lineage.json')
 }
 
 /**
@@ -309,12 +357,13 @@ export function lineageParentOf(graph, id) {
 
 /**
  * Walk both parent kinds to the provider-facing lineage root: a recorded fork
- * edge first, then a seeded subagent's `parentSession`, alternating until
- * neither moves. A single pass of each is not enough: a fork of a seeded child
- * whose direct parent is itself a recorded fork must keep walking after the
- * seeded hop. Both hops bound the walk and a shared `visited` set makes a
- * corrupt mixed cycle stop at the last reached id. Undefined when the start
- * has no lineage at all, so callers keep the session's own id.
+ * edge first, then a fork source encoded in the session header, then a seeded
+ * subagent's `parentSession`, alternating until none moves. A single pass of
+ * each is not enough: a fork of a seeded child whose direct parent is itself a
+ * recorded fork must keep walking after the seeded hop. Every hop is bounded
+ * and a shared `visited` set makes a corrupt mixed cycle stop at the last
+ * reached id. Undefined when the start has no lineage at all, so callers keep
+ * the session's own id.
  */
 export function lineageRootFor(sessions, graph, id) {
   if (typeof id !== 'string' || id === '') return undefined
@@ -322,7 +371,9 @@ export function lineageRootFor(sessions, graph, id) {
   let moved = false
   const visited = new Set([id])
   for (let depth = 0; depth < MAX_LINEAGE_DEPTH; depth += 1) {
-    const next = lineageParentOf(graph, current) ?? seededRootFor(sessions, current)
+    const next = lineageParentOf(graph, current)
+      ?? headerForkParent(sessions, current)
+      ?? seededRootFor(sessions, current)
     if (next === undefined || next === current || visited.has(next)) break
     moved = true
     visited.add(next)
@@ -332,12 +383,42 @@ export function lineageRootFor(sessions, graph, id) {
 }
 
 /**
+ * Walk fork lineage only: recorded graph edges plus fork children whose
+ * header records their source (`origin` side/rewind or a seeded ordinary
+ * fork). Seeded subagent parents are not followed here, so
+ * `share-fork-lineage` stays independent from `share-seeded-root`. Undefined
+ * when the start has no fork lineage, so callers keep the session's own id.
+ */
+export function forkLineageRootFor(sessions, graph, id) {
+  if (typeof id !== 'string' || id === '') return undefined
+  let current = id
+  let moved = false
+  const visited = new Set([id])
+  for (let depth = 0; depth < MAX_LINEAGE_DEPTH; depth += 1) {
+    const next = lineageParentOf(graph, current) ?? headerForkParent(sessions, current)
+    if (next === undefined || next === current || visited.has(next)) break
+    moved = true
+    visited.add(next)
+    current = next
+  }
+  return moved ? current : undefined
+}
+
+/** Whether the id is a fork child mapped by the graph or by its own header. */
+function isMappedFork(sessions, graph, id) {
+  if (graph instanceof Map && graph.has(id)) return true
+  return headerForkParent(sessions, id) !== undefined
+}
+
+/**
  * Wrap one Session controller's `fork` so every child records its immediate
  * source before the call resolves. The in-memory graph is authoritative for
  * the next provider request; `persist` is best-effort. A failed write never
- * fails the fork. Re-applying retargets the existing wrapper.
+ * fails the fork. A child whose header already records its source (a side
+ * conversation) needs no graph edge and does not touch the file. Re-applying
+ * retargets the existing wrapper.
  */
-export function installForkLineage(controller, graph, persist) {
+export function installForkLineage(controller, graph, persist, sessions) {
   if (controller === null || (typeof controller !== 'object' && typeof controller !== 'function')) {
     return () => {}
   }
@@ -349,6 +430,7 @@ export function installForkLineage(controller, graph, persist) {
     const token = Symbol('plain-session-id/fork-lineage-generation')
     existing.graph = graph
     existing.persist = persist
+    existing.sessions = sessions
     existing.token = token
     return () => {
       if (existing.token !== token) return
@@ -361,6 +443,7 @@ export function installForkLineage(controller, graph, persist) {
   const state = {
     graph,
     persist,
+    sessions,
     token: Symbol('plain-session-id/fork-lineage-generation'),
   }
   const fork = async function fork(request) {
@@ -369,8 +452,14 @@ export function installForkLineage(controller, graph, persist) {
       const child = result !== null && typeof result === 'object' ? result.sessionId : undefined
       const source = request !== null && typeof request === 'object' ? request.sessionId : undefined
       if (typeof child === 'string' && child !== '' && typeof source === 'string' && source !== '') {
-        state.graph.set(child, source)
-        if (typeof state.persist === 'function') await state.persist()
+        const childHeader = headerOf(state.sessions, child)
+        const headerCovers = childHeader !== undefined
+          && isForkHeader(childHeader)
+          && childHeader.parentSession === source
+        if (!headerCovers) {
+          state.graph.set(child, source)
+          if (typeof state.persist === 'function') await state.persist()
+        }
       }
     } catch {
       /* lineage is best-effort; the fork result stands */
@@ -429,10 +518,6 @@ export function installForkLineage(controller, graph, persist) {
 export function rewriteOptions(options, prefixes, resolveRoot) {
   try {
     if (options === null || typeof options !== 'object') return options
-    // `prepareCall` and `stream` are both wrapped, and an adapter whose
-    // prepareCall delegates to this.stream would run the replacement twice.
-    // Mark the copy so the inner layer leaves it alone.
-    if (REWRITTEN_OPTIONS.has(options)) return options
     const current = options.sessionId
     if (current === undefined || current === null) return options
     const text = String(current)
@@ -443,9 +528,7 @@ export function rewriteOptions(options, prefixes, resolveRoot) {
     }
     const bare = stripPrefix(chosen, prefixes)
     if (bare === text) return options
-    const rewritten = { ...options, sessionId: bare }
-    REWRITTEN_OPTIONS.add(rewritten)
-    return rewritten
+    return { ...options, sessionId: bare }
   } catch {
     return options
   }
@@ -482,11 +565,13 @@ function wrapPrepared(prepared, state) {
 }
 
 /**
- * Wrap one adapter instance in place and return its generation-scoped
- * disposer. Undefined when the adapter refuses the wrapper. A re-apply shares
- * one wrapper and retargets it; the generation token makes every older
- * cleanup inert, so an overlapping old instance cannot restore the original
- * over a newer one.
+ * Wrap one adapter instance's `prepareCall` dispatch and return its
+ * generation-scoped disposer. Undefined when the adapter refuses the wrapper.
+ * DSH 0.3 dispatches every model call through `adapter.prepareCall` and the
+ * returned `PreparedAdapterCall.stream`, so the bare adapter `stream` method
+ * stays untouched. A re-apply shares one wrapper and retargets it; the
+ * generation token makes every older cleanup inert, so an overlapping old
+ * instance cannot restore the original over a newer one.
  */
 function patchAdapter(adapter, prefixes, resolveRoot, excluded) {
   if (adapter === null || (typeof adapter !== 'object' && typeof adapter !== 'function')) return undefined
@@ -511,9 +596,8 @@ function patchAdapter(adapter, prefixes, resolveRoot, excluded) {
     restore: undefined,
   }
   const hadPrepare = Object.prototype.hasOwnProperty.call(adapter, 'prepareCall')
-  const hadStream = Object.prototype.hasOwnProperty.call(adapter, 'stream')
   const originalPrepare = typeof adapter.prepareCall === 'function' ? adapter.prepareCall : undefined
-  const originalStream = typeof adapter.stream === 'function' ? adapter.stream : undefined
+  if (originalPrepare === undefined) return undefined
   const prepareCall = function prepareCall(provider, model, signal) {
     const pending = originalPrepare.call(this, provider, model, signal)
     if (isExcludedProvider(state, provider)) return pending
@@ -522,25 +606,14 @@ function patchAdapter(adapter, prefixes, resolveRoot, excluded) {
     }
     return wrapPrepared(pending, state)
   }
-  const stream = function stream(options) {
-    if (isExcludedProvider(state, options?.provider)) return originalStream.call(this, options)
-    return originalStream.call(this, rewriteOptions(options, state.prefixes, state.resolveRoot))
-  }
   try {
     Object.defineProperty(adapter, PATCH, { value: state, configurable: true })
-    if (originalPrepare !== undefined) adapter.prepareCall = prepareCall
-    if (originalStream !== undefined) adapter.stream = stream
+    adapter.prepareCall = prepareCall
   } catch {
     try {
       delete adapter[PATCH]
-      if (originalPrepare !== undefined) {
-        if (hadPrepare) adapter.prepareCall = originalPrepare
-        else delete adapter.prepareCall
-      }
-      if (originalStream !== undefined) {
-        if (hadStream) adapter.stream = originalStream
-        else delete adapter.stream
-      }
+      if (hadPrepare) adapter.prepareCall = originalPrepare
+      else delete adapter.prepareCall
     } catch {
       /* a sealed adapter cannot be wrapped at all */
     }
@@ -548,14 +621,8 @@ function patchAdapter(adapter, prefixes, resolveRoot, excluded) {
   }
   state.restore = () => {
     try {
-      if (originalPrepare !== undefined) {
-        if (hadPrepare) adapter.prepareCall = originalPrepare
-        else delete adapter.prepareCall
-      }
-      if (originalStream !== undefined) {
-        if (hadStream) adapter.stream = originalStream
-        else delete adapter.stream
-      }
+      if (hadPrepare) adapter.prepareCall = originalPrepare
+      else delete adapter.prepareCall
       delete adapter[PATCH]
     } catch {
       /* an adapter that cannot be restored keeps its wrapper; it is inert without this module */
@@ -591,14 +658,6 @@ function registeredAdapters(llm) {
       add(llm.registration(id)?.adapter)
     } catch {
       /* a route that vanished between listing and lookup is skipped */
-    }
-  }
-  if (adapters.length === 0) {
-    try {
-      const map = llm.adapters
-      if (map instanceof Map) for (const registration of map.values()) add(registration?.adapter)
-    } catch {
-      /* the private registry is only a fallback for runtimes without registration() */
     }
   }
   return adapters
@@ -666,10 +725,10 @@ export function apply(ctx, config) {
         if (!shareForkLineage) return seeded(id)
         if (!shareSeededRoot) {
           if (purpose !== undefined) return id
-          return lineageParentOf(graph, id) ?? id
+          return forkLineageRootFor(ctx.sessions, graph, id) ?? id
         }
         if (purpose !== undefined) {
-          if (graph.has(id)) return id
+          if (isMappedFork(ctx.sessions, graph, id)) return id
           return seeded(id)
         }
         const root = lineageRootFor(ctx.sessions, graph, id)
@@ -682,6 +741,7 @@ export function apply(ctx, config) {
       scope?.sessionController ?? scope?.get?.('sessionController'),
       graph,
       persistLineage,
+      ctx.sessions,
     )
     if (typeof ctx.inject === 'function') {
       ctx.inject(['sessionController'], (scope) => {
@@ -730,13 +790,4 @@ export function apply(ctx, config) {
   // The title helper is an auxiliary call, not a conversation turn; tag it so
   // the proxy recognizes it from the transport instead of the prompt prefix.
   ctx.on('llm-pi-ai/request-headers', tagTitlePurpose, { global: true })
-  ctx.on(
-    'llm/stream',
-    (_options, next) => {
-      // Late registration or a swapped adapter must be wrapped before dispatch.
-      patchAll()
-      return next()
-    },
-    { global: true, prepend: true },
-  )
 }

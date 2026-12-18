@@ -7,12 +7,13 @@ removes a leading prefix from the value each adapter receives, so every place
 carries the same prefix-free id.
 
 The default-on `share-fork-lineage` mode extends the same reuse to every
-`sessionController.fork` child: the plugin records each child's immediate
-source in a local graph and points the child's provider-facing id at its
-lineage. This covers the native **Branch into a new conversation** action, a
-programmatic `sessionController.fork`, and a fork a client plugin opens in a
-sidebar. It does not hook the Host's lower-level `SessionStore.fork`, which this
-DSH version does not call from the Host. The plugin has no UI of its own.
+conversation fork. A side conversation or rewind child carries its source in
+the session header; an ordinary fork is recorded by wrapping
+`sessionController.fork` in a local graph, and both kinds point the child's
+provider-facing id at their lineage. This covers the native **Branch into a new
+conversation** action, a programmatic `sessionController.fork`, a side
+conversation, and a fork a client plugin opens in a sidebar. The plugin has no
+UI of its own.
 
 The plugin applies to every LLM provider route except the ones listed in
 `exclude-providers`. It is the optional DSH-side companion
@@ -80,9 +81,10 @@ disabling the bundle restores the prefixed value for later requests.
 - With `share-seeded-root` on (the default), a seeded subagent child sends its
   lineage id, walking seeded parents and any recorded fork of those parents to
   the final root; every other session keeps its own id.
-- With `share-fork-lineage` on (the default), every `sessionController.fork`
-  child records its immediate source and sends the prefix-free id of its
-  lineage. The graph is local plugin state; no Session log is modified.
+- With `share-fork-lineage` on (the default), every fork child sends the
+  prefix-free id of its lineage. Header-encoded side/rewind forks read their
+  source from the session header; ordinary forks record their immediate source
+  in the local graph. No Session log is modified.
 - Auxiliary calls with a `purpose` (for example `session-title`) of a mapped
   fork use the fork's own id, so they cannot pollute the lineage's cache entry.
   An unmapped session keeps the legacy seeded-root behavior.
@@ -136,22 +138,27 @@ Caveats:
 
 ## Reuse the parent's cache for every fork
 
-`share-fork-lineage` (default `true`) applies to every `sessionController.fork`
-call, including the native **Branch into a new conversation** action, a
-programmatic fork, and a fork a client plugin opens in a sidebar. The plugin
-wraps the Session controller's `fork` dispatch and records:
+`share-fork-lineage` (default `true`) applies to every conversation fork,
+including the native **Branch into a new conversation** action, a side
+conversation, a rewind child, a programmatic fork, and a fork a client plugin
+opens in a sidebar. DSH records `parentSession` with `isSeeded` on side and
+rewind session headers, so those children resolve their lineage directly; the
+plugin wraps the Session controller's `fork` dispatch and records ordinary
+forks in the local graph as:
 
 ```text
 childSessionId -> immediate sourceSessionId
 ```
 
-It stores only the direct edge, not a resolved final owner. The adapter resolver
-alternates between recorded fork edges and seeded `parentSession` hops until
-neither moves, so a fork of a seeded subagent keeps walking through the
-subagent's parent when that parent is itself a recorded fork. The graph is a
-plugin-owned file, not a Session event.
+It stores only the direct edge, not a resolved final owner, and skips the write
+when the child's header already records the source. The adapter resolver
+alternates between recorded fork edges, header-encoded fork parents, and seeded
+`parentSession` hops until none moves, so a fork of a seeded subagent keeps
+walking through the subagent's parent when that parent is itself a recorded
+fork. The graph is a plugin-owned file, not a Session event.
 
-- Default path: `$DSH_HOME/storages/plain-session-id/fork-lineage.json`.
+- Default path: `$DSH_HOME/state/plain-session-id/fork-lineage.json`, resolved
+  through the Host's `dshPath('state', ...)` helper.
 - Override with `fork-lineage-path` (absolute path recommended).
 - Memory is updated before the fork resolves; the write is a serialized,
   atomic replace. A failed write only warns, and the fork still succeeds.
@@ -186,6 +193,27 @@ Caveats:
   subagent's own id when its seeded ancestors are not live. Ordinary forks of a
   normal session are unaffected because the graph answers without loading the
   source.
+
+### Migrate the lineage graph from 0.4.0 or earlier
+
+Versions up to `0.4.0` wrote the graph to
+`$DSH_HOME/storages/plain-session-id/fork-lineage.json`. The current version
+reads only `$DSH_HOME/state/plain-session-id/fork-lineage.json` and does not
+migrate automatically. Side, rewind and seeded-subagent lineage come from
+Session headers and are unaffected; only ordinary fork edges recorded in the
+old graph lose reuse.
+
+To keep those edges, stop DSH and run this once:
+
+```sh
+old="${DSH_HOME:-$HOME/.dsh}/storages/plain-session-id/fork-lineage.json"
+new="${DSH_HOME:-$HOME/.dsh}/state/plain-session-id/fork-lineage.json"
+[ -f "$old" ] && [ ! -e "$new" ] && mkdir -p -m 700 "$(dirname "$new")" \
+  && cp "$old" "$new" && chmod 600 "$new"
+```
+
+If the new file already exists (an ordinary fork ran after upgrading), do not
+overwrite it; merge the old `edges` into the new file's `edges` by hand instead.
 
 ## Configuration
 
@@ -226,6 +254,13 @@ See [Reuse the parent's cache for every fork](#reuse-the-parents-cache-for-every
 
 ## Development
 
+The `0.4.1` release adapts to DSH `0.3`'s `prepareCall`-returned prepared
+streams (leaving the adapter's own `stream` method untouched), resolves side
+and rewind fork lineage directly from live session headers while recording
+only ordinary forks in the graph, and moves the default graph file to
+`$DSH_HOME/state/plain-session-id/fork-lineage.json` (see the migration step
+above for existing ordinary-fork edges).
+
 The `0.4.0` release narrows `engines.dsh` to `^0.3.0-rc.3`, dropping DSH `0.2.x`
 support; `0.3.4` was the transitional release that still accepted both `0.2.x`
 and `0.3.x`. It has no runtime changes over `0.3.4`.
@@ -262,33 +297,35 @@ plugin is needed to exercise the cache lineage.
 ## Implementation
 
 The plugin wraps each registered adapter's `prepareCall` dispatch and rewrites
-`sessionId` only for the adapter. The `llm/stream` waterfall, request logs,
-billing, and session title keep seeing the original request object. A route in
-`exclude-providers` keeps its stored id on both adapter paths. A copied options
-object is marked as already rewritten, so an adapter whose `prepareCall`
-delegates back to `stream` cannot strip a second prefix. The
-`llm-pi-ai/request-headers` waterfall adds the `x-dsh-request-purpose:
+`sessionId` only for the adapter's prepared stream. In DSH `0.3`, every model
+call is dispatched through `prepareCall` and its returned
+`PreparedAdapterCall.stream`, so the adapter's own `stream` method stays
+untouched; new adapters are picked up from `llm/adapters-updated`. The
+`llm/stream` waterfall, request logs, billing, and session title keep seeing the
+original request object. A route in `exclude-providers` keeps its stored id.
+The `llm-pi-ai/request-headers` waterfall adds the `x-dsh-request-purpose:
 session-title` tag to title calls, so the CPA companion can classify them without
 reading prompt text.
 
 When `share-fork-lineage` is on, the plugin optionally injects
 `sessionController` and wraps its `fork` method with a Symbol-marked wrapper. The
-wrapper records the direct source in memory and awaits a serialized atomic write
-before resolving; a rejected fork records nothing. Cleanup compares the
-controller's own `fork` descriptor with the wrapper it installed, because a
-Cordis traceable proxy returns a fresh method proxy on every read. Re-applies
-share one in-memory graph per file and merge the file at write time, so an older
-generation cannot commit a stale snapshot over a newer edge. A generation token
-makes older cleanups inert so HMR cannot restore the original method over a newer
-wrapper. A missing `sessionController` (for example in a headless profile) skips
-the hook without disabling the adapter rewrite.
+wrapper records an ordinary fork's direct source in memory and awaits a
+serialized atomic write before resolving; a rejected fork records nothing, and
+a child whose header already records its source skips the write. Cleanup
+compares the controller's own `fork` descriptor with the wrapper it installed,
+because a Cordis traceable proxy returns a fresh method proxy on every read.
+Re-applies share one in-memory graph per file and merge the file at write time,
+so an older generation cannot commit a stale snapshot over a newer edge. A
+generation token makes older cleanups inert so HMR cannot restore the original
+method over a newer wrapper. A missing `sessionController` (for example in a
+headless profile) skips the hook without disabling the adapter rewrite.
 
-When `share-seeded-root` is on, the rewrite walks the recorded fork graph and
-`header.parentSession` through `ctx.sessions.get`, alternating the two parent
-kinds until neither moves; when the direct parent is not seeded its own id is
-used, when a seeded ancestor is not live the walk stops at the last usable id, and
-a cycle stops at the last visited id. With `share-fork-lineage` off, only the
-seeded walk runs. Auxiliary calls with a purpose use the fork's own id for a
-mapped fork and keep the seeded-root behavior otherwise. Wrappers are retargeted
-when the prefix list or an option changes and removed when the bundle is
-disabled.
+When `share-seeded-root` is on, the rewrite walks the recorded fork graph,
+header-encoded fork parents, and seeded `header.parentSession` through
+`ctx.sessions.get`, alternating the kinds until none moves; when the direct
+parent is not seeded its own id is used, when a seeded ancestor is not live the
+seeded walk falls back to the child's own id, and a cycle stops at the last visited id. With
+`share-fork-lineage` off, only the seeded walk runs. Auxiliary calls with a
+purpose use the fork's own id for a mapped fork and keep the seeded-root behavior
+otherwise. Wrappers are retargeted when the prefix list or an option changes and
+removed when the bundle is disabled.

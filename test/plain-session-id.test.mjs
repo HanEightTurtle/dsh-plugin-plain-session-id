@@ -6,6 +6,7 @@ import { join } from 'node:path'
 import {
   apply,
   defaultLineagePath,
+  forkLineageRootFor,
   installForkLineage,
   isReplaceFallback,
   lineageParentOf,
@@ -117,7 +118,7 @@ function fakeLlm(adapter) {
 
 function makeAdapter(calls) {
   return {
-    async prepareCall(_provider, _model) {
+    prepareCall(_provider, _model) {
       return {
         model: 'deepseek-flash',
         stream(options) {
@@ -131,6 +132,13 @@ function makeAdapter(calls) {
       return []
     },
   }
+}
+
+/** Dispatch like DSH 0.3: resolve the prepared call, then stream its options. */
+function dispatch(adapter, options = {}) {
+  const prepared = adapter.prepareCall(options.provider ?? 'cpa', 'deepseek-flash')
+  assert.equal(typeof prepared.then, 'undefined')
+  return prepared.stream(options)
 }
 
 function header(id, extra = {}) {
@@ -204,13 +212,15 @@ test('prepareCall dispatch sees the bare id and the stream stays untouched', asy
   assert.equal(original.sessionId, 'session-8f88ffa9-0000-4000-8000-000000000000')
 })
 
-test('direct adapter stream is rewritten too', () => {
+test('adapter stream stays unpatched while prepareCall dispatch rewrites', () => {
   const calls = []
   const adapter = makeAdapter(calls)
+  const originalStream = adapter.stream
   const ctx = fakeContext(fakeLlm(adapter))
   apply(ctx, {})
 
-  adapter.stream({ sessionId: 'sess-abc' })
+  assert.equal(adapter.stream, originalStream)
+  dispatch(adapter, { sessionId: 'sess-abc' })
   assert.equal(calls[0].sessionId, 'abc')
 })
 
@@ -220,13 +230,13 @@ test('custom prefixes are honoured', () => {
   const ctx = fakeContext(fakeLlm(adapter))
   apply(ctx, { prefixes: ['conv-'] })
 
-  adapter.stream({ sessionId: 'conv-abc' })
-  adapter.stream({ sessionId: 'session-abc' })
+  dispatch(adapter, { sessionId: 'conv-abc' })
+  dispatch(adapter, { sessionId: 'session-abc' })
   assert.equal(calls[0].sessionId, 'abc')
   assert.equal(calls[1].sessionId, 'session-abc')
 })
 
-test('late registration is patched from the stream hook', () => {
+test('late registration is patched from llm/adapters-updated', () => {
   const calls = []
   const adapter = makeAdapter(calls)
   const registry = new Map()
@@ -239,11 +249,10 @@ test('late registration is patched from the stream hook', () => {
   apply(ctx, {})
 
   registry.set('cpa', { adapter })
-  const chunks = ctx.fire('llm/stream', { provider: 'cpa', sessionId: 'session-abc' }, () => [])
-
-  assert.deepEqual(chunks, [])
-  adapter.stream({ sessionId: 'session-abc' })
+  ctx.fire('llm/adapters-updated')
+  dispatch(adapter, { sessionId: 'session-abc' })
   assert.equal(calls[0].sessionId, 'abc')
+  assert.equal(ctx.has('llm/stream'), false)
 })
 
 test('dispose restores the original adapter methods', () => {
@@ -256,8 +265,31 @@ test('dispose restores the original adapter methods', () => {
   assert.notEqual(adapter.prepareCall, prepareCall)
   ctx.dispose()
   assert.equal(adapter.prepareCall, prepareCall)
-  adapter.stream({ sessionId: 'session-abc' })
+  dispatch(adapter, { sessionId: 'session-abc' })
   assert.equal(calls[0].sessionId, 'session-abc')
+})
+
+test('an adapter with an inherited prepareCall is wrapped and restored', () => {
+  const calls = []
+  const proto = {
+    prepareCall() {
+      return { model: 'x', stream: (options) => this.stream(options) }
+    },
+  }
+  const adapter = Object.create(proto)
+  adapter.stream = (options) => {
+    calls.push(options)
+    return []
+  }
+  const ctx = fakeContext(fakeLlm(adapter))
+  apply(ctx, {})
+
+  dispatch(adapter, { sessionId: 'session-abc' })
+  assert.equal(calls[0].sessionId, 'abc')
+  ctx.dispose()
+  assert.equal(Object.prototype.hasOwnProperty.call(adapter, 'prepareCall'), false)
+  dispatch(adapter, { sessionId: 'session-abc' })
+  assert.equal(calls[1].sessionId, 'session-abc')
 })
 
 test('share-seeded-root defaults on and only a literal false disables it', () => {
@@ -279,7 +311,7 @@ test('share-seeded-root off keeps a seeded child on its own prefix-stripped id',
   ])
   apply(fakeContext(fakeLlm(adapter), sessions), { 'share-seeded-root': false })
 
-  adapter.stream({ sessionId: 'session-child' })
+  dispatch(adapter, { sessionId: 'session-child' })
   assert.equal(calls[0].sessionId, 'child')
 })
 
@@ -311,7 +343,7 @@ test('share-seeded-root on walks a multi-level chain to the topmost root', () =>
   ])
   apply(fakeContext(fakeLlm(adapter), sessions), { 'share-seeded-root': true })
 
-  adapter.stream({ sessionId: 'session-leaf' })
+  dispatch(adapter, { sessionId: 'session-leaf' })
   assert.equal(calls[0].sessionId, 'top')
 })
 
@@ -325,7 +357,7 @@ test('share-seeded-root on uses the direct parent when it is not itself seeded',
   ])
   apply(fakeContext(fakeLlm(adapter), sessions), { 'share-seeded-root': true })
 
-  adapter.stream({ sessionId: 'session-leaf' })
+  dispatch(adapter, { sessionId: 'session-leaf' })
   assert.equal(calls[0].sessionId, 'parent')
 })
 
@@ -338,7 +370,7 @@ test('share-seeded-root on leaves a non-seeded subagent on its own id', () => {
   ])
   apply(fakeContext(fakeLlm(adapter), sessions), { 'share-seeded-root': true })
 
-  adapter.stream({ sessionId: 'session-child' })
+  dispatch(adapter, { sessionId: 'session-child' })
   assert.equal(calls[0].sessionId, 'child')
 })
 
@@ -348,7 +380,7 @@ test('share-seeded-root on leaves a root session on its own id', () => {
   const sessions = sessionStore([['session-root', header('session-root')]])
   apply(fakeContext(fakeLlm(adapter), sessions), { 'share-seeded-root': true })
 
-  adapter.stream({ sessionId: 'session-root' })
+  dispatch(adapter, { sessionId: 'session-root' })
   assert.equal(calls[0].sessionId, 'root')
 })
 
@@ -359,9 +391,9 @@ test('share-seeded-root on falls back to the own id for missing sessions and anc
   apply(fakeContext(fakeLlm(adapter), sessions), { 'share-seeded-root': true })
 
   // The child itself is not live.
-  adapter.stream({ sessionId: 'session-unloaded' })
+  dispatch(adapter, { sessionId: 'session-unloaded' })
   // The child is live but its ancestor is not.
-  adapter.stream({ sessionId: 'session-child' })
+  dispatch(adapter, { sessionId: 'session-child' })
 
   assert.equal(calls[0].sessionId, 'unloaded')
   assert.equal(calls[1].sessionId, 'child')
@@ -376,7 +408,7 @@ test('share-seeded-root on strips the prefix from the chosen root id', () => {
   ])
   apply(fakeContext(fakeLlm(adapter), sessions), { 'share-seeded-root': true })
 
-  adapter.stream({ sessionId: 'session-child' })
+  dispatch(adapter, { sessionId: 'session-child' })
   assert.equal(calls[0].sessionId, 'root-abc')
 })
 
@@ -389,7 +421,7 @@ test('share-seeded-root on stops at the last visited id on a parent cycle', () =
   ])
   apply(fakeContext(fakeLlm(adapter), sessions), { 'share-seeded-root': true })
 
-  adapter.stream({ sessionId: 'session-a' })
+  dispatch(adapter, { sessionId: 'session-a' })
   assert.equal(calls[0].sessionId, 'b')
 })
 
@@ -423,11 +455,11 @@ test('re-applying the plugin retargets the resolver when the option changes', ()
   ])
 
   apply(fakeContext(llm, sessions), { 'share-seeded-root': false })
-  adapter.stream({ sessionId: 'session-child' })
+  dispatch(adapter, { sessionId: 'session-child' })
   apply(fakeContext(llm, sessions), { 'share-seeded-root': true })
-  adapter.stream({ sessionId: 'session-child' })
+  dispatch(adapter, { sessionId: 'session-child' })
   apply(fakeContext(llm, sessions), { 'share-seeded-root': false })
-  adapter.stream({ sessionId: 'session-child' })
+  dispatch(adapter, { sessionId: 'session-child' })
 
   assert.deepEqual(
     calls.map((options) => options.sessionId),
@@ -501,7 +533,7 @@ test('share-fork-lineage on reuses the immediate parent for an ordinary fork', (
   ])
   apply(fakeContext(fakeLlm(adapter), sessions), { 'fork-lineage-path': file })
 
-  adapter.stream({ sessionId: 'session-child' })
+  dispatch(adapter, { sessionId: 'session-child' })
   assert.equal(calls[0].sessionId, 'main')
 })
 
@@ -516,7 +548,7 @@ test('share-fork-lineage resolves the chain before the seeded root', (t) => {
   ])
   apply(fakeContext(fakeLlm(adapter), sessions), { 'fork-lineage-path': file })
 
-  adapter.stream({ sessionId: 'session-child' })
+  dispatch(adapter, { sessionId: 'session-child' })
   assert.equal(calls[0].sessionId, 'root')
 })
 
@@ -534,7 +566,7 @@ test('share-seeded-root off keeps a mapped fork on its lineage parent', (t) => {
     'share-seeded-root': false,
   })
 
-  adapter.stream({ sessionId: 'session-child' })
+  dispatch(adapter, { sessionId: 'session-child' })
   assert.equal(calls[0].sessionId, 'sub')
 })
 
@@ -551,7 +583,7 @@ test('share-fork-lineage false ignores the graph and the fork hook', async (t) =
   apply(ctx, { 'fork-lineage-path': file, 'share-fork-lineage': false })
 
   await controller.fork({ sessionId: 'session-main' })
-  adapter.stream({ sessionId: 'session-child' })
+  dispatch(adapter, { sessionId: 'session-child' })
   assert.equal(calls[0].sessionId, 'child')
   // The existing edge is untouched: the option disables both the resolver and
   // the fork hook, so this run must not rewrite the graph.
@@ -559,7 +591,41 @@ test('share-fork-lineage false ignores the graph and the fork hook', async (t) =
   ctx.dispose()
 })
 
-test('purpose calls of a mapped fork use the fork own id on both adapter paths', async (t) => {
+test('share-fork-lineage false also ignores header-encoded forks', (t) => {
+  const calls = []
+  const adapter = makeAdapter(calls)
+  const file = tempLineage(t, {})
+  const sessions = sessionStore([
+    ['session-side', header('session-side', { isSeeded: true, origin: 'side', parentSession: 'session-main' })],
+    ['session-main', header('session-main')],
+  ])
+  apply(fakeContext(fakeLlm(adapter), sessions), {
+    'fork-lineage-path': file,
+    'share-fork-lineage': false,
+  })
+
+  dispatch(adapter, { sessionId: 'session-side' })
+  assert.equal(calls[0].sessionId, 'side')
+})
+
+test('share-seeded-root false still resolves a header-mapped side fork', (t) => {
+  const calls = []
+  const adapter = makeAdapter(calls)
+  const file = tempLineage(t, {})
+  const sessions = sessionStore([
+    ['session-side', header('session-side', { isSeeded: true, origin: 'side', parentSession: 'session-main' })],
+    ['session-main', header('session-main')],
+  ])
+  apply(fakeContext(fakeLlm(adapter), sessions), {
+    'fork-lineage-path': file,
+    'share-seeded-root': false,
+  })
+
+  dispatch(adapter, { sessionId: 'session-side' })
+  assert.equal(calls[0].sessionId, 'main')
+})
+
+test('purpose calls of a mapped fork use the fork own id through adapter dispatch', async (t) => {
   const calls = []
   const adapter = makeAdapter(calls)
   const file = tempLineage(t, { 'session-child': 'session-main' })
@@ -569,7 +635,7 @@ test('purpose calls of a mapped fork use the fork own id on both adapter paths',
   ])
   apply(fakeContext(fakeLlm(adapter), sessions), { 'fork-lineage-path': file })
 
-  adapter.stream({ sessionId: 'session-child', purpose: 'session-title' })
+  dispatch(adapter, { sessionId: 'session-child', purpose: 'session-title' })
   const prepared = await adapter.prepareCall('cpa', 'deepseek-flash')
   prepared.stream({ sessionId: 'session-child', purpose: 'session-title' })
   assert.deepEqual(calls.map((options) => options.sessionId), ['child', 'child'])
@@ -585,7 +651,7 @@ test('purpose calls of an unmapped seeded child keep the legacy seeded root', (t
   ])
   apply(fakeContext(fakeLlm(adapter), sessions), { 'fork-lineage-path': file })
 
-  adapter.stream({ sessionId: 'session-child', purpose: 'session-title' })
+  dispatch(adapter, { sessionId: 'session-child', purpose: 'session-title' })
   assert.equal(calls[0].sessionId, 'root')
 })
 
@@ -613,7 +679,7 @@ test('the fork hook records the immediate source before the fork resolves', asyn
   const pending = controller.fork({ sessionId: 'session-main' })
   release()
   assert.deepEqual(await pending, { sessionId: 'session-child' })
-  adapter.stream({ sessionId: 'session-child' })
+  dispatch(adapter, { sessionId: 'session-child' })
   assert.equal(calls[0].sessionId, 'main')
   assert.deepEqual(JSON.parse(readFileSync(file, 'utf8')).edges, { 'session-child': 'session-main' })
   ctx.dispose()
@@ -636,7 +702,7 @@ test('a late Session controller installs the fork hook', async (t) => {
   const controller = { async fork() { return { sessionId: 'session-child' } } }
   ctx.provide('sessionController', controller)
   await controller.fork({ sessionId: 'session-main' })
-  adapter.stream({ sessionId: 'session-child' })
+  dispatch(adapter, { sessionId: 'session-child' })
   assert.equal(calls[0].sessionId, 'main')
   ctx.dispose()
 })
@@ -654,7 +720,7 @@ test('a rejected fork records nothing', async (t) => {
   apply(ctx, { 'fork-lineage-path': file })
 
   await assert.rejects(controller.fork({ sessionId: 'session-main' }), /boom/)
-  adapter.stream({ sessionId: 'session-child' })
+  dispatch(adapter, { sessionId: 'session-child' })
   assert.equal(calls[0].sessionId, 'child')
   assert.equal(readLineage(file).size, 0)
   ctx.dispose()
@@ -693,11 +759,26 @@ test('installForkLineage restores an inherited fork without leaving an own prope
   assert.equal(controller.fork, proto.fork)
 })
 
-test('defaultLineagePath follows dshHomePath', () => {
+test('defaultLineagePath uses dshPath state category and dshHomePath helper', () => {
   const home = join(TEST_HOME, 'home')
+  const resolvePath = (location, ...segments) => {
+    const category = typeof location === 'string' ? location : location.category
+    const base = typeof location === 'string' ? home : (location.dshHome ?? home)
+    return join(base, category, ...segments)
+  }
+  assert.equal(
+    defaultLineagePath({
+      get: (name) => {
+        if (name === 'dshHomePath') return (...segments) => join(home, ...segments)
+        if (name === 'dshPath') return resolvePath
+        return undefined
+      },
+    }),
+    join(home, 'state', 'plain-session-id', 'fork-lineage.json'),
+  )
   assert.equal(
     defaultLineagePath({ get: (name) => name === 'dshHomePath' ? home : undefined }),
-    join(home, 'storages', 'plain-session-id', 'fork-lineage.json'),
+    join(home, 'state', 'plain-session-id', 'fork-lineage.json'),
   )
 })
 
@@ -721,21 +802,21 @@ test('installForkLineage restores its wrapper through a traceable proxy', async 
 test('an older adapter generation cannot restore over a newer one', () => {
   const calls = []
   const adapter = makeAdapter(calls)
-  const originalStream = adapter.stream
+  const originalPrepare = adapter.prepareCall
   const ctx1 = fakeContext(fakeLlm(adapter))
   apply(ctx1, {})
-  const wrapped = adapter.stream
+  const wrapped = adapter.prepareCall
 
   const ctx2 = fakeContext(fakeLlm(adapter))
   apply(ctx2, {})
 
   ctx1.dispose()
-  assert.equal(adapter.stream, wrapped)
-  adapter.stream({ sessionId: 'session-abc' })
+  assert.equal(adapter.prepareCall, wrapped)
+  dispatch(adapter, { sessionId: 'session-abc' })
   assert.equal(calls.at(-1).sessionId, 'abc')
 
   ctx2.dispose()
-  assert.equal(adapter.stream, originalStream)
+  assert.equal(adapter.prepareCall, originalPrepare)
 })
 
 test('a re-apply keeps edges recorded before the file was replaced', async (t) => {
@@ -756,7 +837,7 @@ test('a re-apply keeps edges recorded before the file was replaced', async (t) =
 
   const ctx2 = fakeContext(fakeLlm(adapter), sessions, new Map(services))
   apply(ctx2, { 'fork-lineage-path': file })
-  adapter.stream({ sessionId: 'child-of-session-main' })
+  dispatch(adapter, { sessionId: 'child-of-session-main' })
   assert.equal(calls.at(-1).sessionId, 'main')
 
   await controller.fork({ sessionId: 'session-second' })
@@ -786,6 +867,76 @@ test('lineageRootFor alternates fork and seeded parents to the final root', () =
   assert.equal(lineageRootFor(sessions, graph, 'session-D'), 'session-A')
 })
 
+test('fork lineage resolves side, rewind and historical ordinary headers without graph edges', (t) => {
+  const calls = []
+  const adapter = makeAdapter(calls)
+  const file = tempLineage(t, {})
+  const sessions = sessionStore([
+    ['session-side', header('session-side', { isSeeded: true, origin: 'side', parentSession: 'session-main' })],
+    ['session-rewind', header('session-rewind', { isSeeded: true, origin: 'rewind', parentSession: 'session-main' })],
+    ['session-branch', header('session-branch', { isSeeded: true, parentSession: 'session-main' })],
+    ['session-fresh', header('session-fresh', { isSeeded: false, origin: 'subagent', parentSession: 'session-main' })],
+    ['session-main', header('session-main')],
+  ])
+  apply(fakeContext(fakeLlm(adapter), sessions), { 'fork-lineage-path': file })
+
+  for (const id of ['session-side', 'session-rewind', 'session-branch', 'session-fresh']) {
+    dispatch(adapter, { sessionId: id })
+  }
+  assert.deepEqual(calls.map((options) => options.sessionId), ['main', 'main', 'main', 'fresh'])
+})
+
+test('forkLineageRootFor alternates header forks and graph edges', () => {
+  const sessions = sessionStore([
+    ['session-side', header('session-side', { isSeeded: true, origin: 'side', parentSession: 'session-branch' })],
+    ['session-branch', header('session-branch', { isSeeded: true })],
+    ['session-main', header('session-main')],
+  ])
+  const graph = new Map([['session-branch', 'session-main']])
+
+  assert.equal(forkLineageRootFor(sessions, graph, 'session-side'), 'session-main')
+  assert.equal(forkLineageRootFor(sessions, new Map(), 'session-side'), 'session-branch')
+  assert.equal(forkLineageRootFor(sessions, graph, 'session-main'), undefined)
+})
+
+test('purpose calls of a header-mapped side fork use its own id', (t) => {
+  const calls = []
+  const adapter = makeAdapter(calls)
+  const file = tempLineage(t, {})
+  const sessions = sessionStore([
+    ['session-side', header('session-side', { isSeeded: true, origin: 'side', parentSession: 'session-main' })],
+    ['session-main', header('session-main')],
+  ])
+  apply(fakeContext(fakeLlm(adapter), sessions), { 'fork-lineage-path': file })
+
+  dispatch(adapter, { sessionId: 'session-side' })
+  dispatch(adapter, { sessionId: 'session-side', purpose: 'session-title' })
+  assert.deepEqual(calls.map((options) => options.sessionId), ['main', 'side'])
+})
+
+test('a side fork whose header records its source skips the graph write', async (t) => {
+  const calls = []
+  const adapter = makeAdapter(calls)
+  const file = tempLineage(t, {})
+  const sessions = sessionStore([
+    ['session-side', header('session-side', { isSeeded: true, origin: 'side', parentSession: 'session-main' })],
+    ['session-main', header('session-main')],
+  ])
+  const controller = { async fork() { return { sessionId: 'session-side' } } }
+  const ctx = fakeContext(
+    fakeLlm(adapter),
+    sessions,
+    new Map([['sessionController', controller]]),
+  )
+  apply(ctx, { 'fork-lineage-path': file })
+
+  await controller.fork({ sessionId: 'session-main', origin: 'side' })
+  assert.deepEqual(JSON.parse(readFileSync(file, 'utf8')).edges, {})
+  dispatch(adapter, { sessionId: 'session-side' })
+  assert.equal(calls[0].sessionId, 'main')
+  ctx.dispose()
+})
+
 test('share-fork-lineage resolves a fork of a seeded child to the fork root', (t) => {
   const calls = []
   const adapter = makeAdapter(calls)
@@ -802,7 +953,7 @@ test('share-fork-lineage resolves a fork of a seeded child to the fork root', (t
   apply(fakeContext(fakeLlm(adapter), sessions), { 'fork-lineage-path': file })
 
   for (const id of ['session-A', 'session-B', 'session-C', 'session-D']) {
-    adapter.stream({ sessionId: id })
+    dispatch(adapter, { sessionId: id })
   }
   assert.deepEqual(calls.map((options) => options.sessionId), ['A', 'A', 'A', 'A'])
 })
@@ -818,18 +969,18 @@ test('a purpose call of an unmapped seeded child keeps the seeded parent', (t) =
   ])
   apply(fakeContext(fakeLlm(adapter), sessions), { 'fork-lineage-path': file })
 
-  adapter.stream({ sessionId: 'session-C' })
-  adapter.stream({ sessionId: 'session-C', purpose: 'session-title' })
+  dispatch(adapter, { sessionId: 'session-C' })
+  dispatch(adapter, { sessionId: 'session-C', purpose: 'session-title' })
   assert.deepEqual(calls.map((options) => options.sessionId), ['A', 'B'])
 })
 
-test('excluded providers keep the stored session id on both adapter paths', async () => {
+test('excluded providers keep the stored session id through adapter dispatch', async () => {
   const calls = []
   const adapter = makeAdapter(calls)
   apply(fakeContext(fakeLlm(adapter)), { 'exclude-providers': ['official'] })
 
-  adapter.stream({ provider: 'official', sessionId: 'session-abc' })
-  adapter.stream({ provider: 'cpa', sessionId: 'session-abc' })
+  dispatch(adapter, { provider: 'official', sessionId: 'session-abc' })
+  dispatch(adapter, { provider: 'cpa', sessionId: 'session-abc' })
   const official = await adapter.prepareCall('official', 'm')
   official.stream({ provider: 'official', sessionId: 'session-abc' })
   const cpa = await adapter.prepareCall('cpa', 'm')
@@ -843,12 +994,12 @@ test('a re-apply retargets the excluded provider set', () => {
   const adapter = makeAdapter(calls)
   const ctx1 = fakeContext(fakeLlm(adapter))
   apply(ctx1, { 'exclude-providers': ['cpa'] })
-  adapter.stream({ provider: 'cpa', sessionId: 'session-abc' })
+  dispatch(adapter, { provider: 'cpa', sessionId: 'session-abc' })
   assert.equal(calls[0].sessionId, 'session-abc')
 
   const ctx2 = fakeContext(fakeLlm(adapter))
   apply(ctx2, {})
-  adapter.stream({ provider: 'cpa', sessionId: 'session-abc' })
+  dispatch(adapter, { provider: 'cpa', sessionId: 'session-abc' })
   assert.equal(calls[1].sessionId, 'abc')
   ctx1.dispose()
   ctx2.dispose()
@@ -863,7 +1014,7 @@ test('resolveExcludedProviders trims strings and ignores other values', () => {
 test('a base-style adapter rewrites the id only once', async () => {
   const calls = []
   const adapter = {
-    async prepareCall() {
+    prepareCall() {
       return { model: 'x', stream: (options) => this.stream(options) }
     },
     stream(options) {
@@ -875,7 +1026,7 @@ test('a base-style adapter rewrites the id only once', async () => {
 
   const prepared = await adapter.prepareCall('cpa', 'x')
   prepared.stream({ sessionId: 'session-sess-abc' })
-  adapter.stream({ sessionId: 'session-sess-abc' })
+  dispatch(adapter, { sessionId: 'session-sess-abc' })
   assert.deepEqual(calls.map((options) => options.sessionId), ['sess-abc', 'sess-abc'])
 })
 

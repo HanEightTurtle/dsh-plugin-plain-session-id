@@ -5,13 +5,13 @@
 `dsh-plugin-plain-session-id` is a DeepSeek Harness (DSH) plugin that removes a leading prefix from the session id each LLM adapter receives, so provider affinity headers and `prompt_cache_key` carry one prefix-free id.
 
 - The default-on `share-seeded-root` mode points a seeded subagent child's provider-facing id at its lineage root.
-- The default-on `share-fork-lineage` mode records each `sessionController.fork` child's immediate source in a local graph and points the child's provider-facing id at its lineage, so conversation branches reuse the prompt cache lineage.
+- The default-on `share-fork-lineage` mode points each conversation fork child's provider-facing id at its lineage: side and rewind headers carry their source directly, and the plugin records ordinary `sessionController.fork` children's immediate source in a local graph.
 
 The plugin has no UI of its own. It does not change the stored, displayed or resumed session id, and it does not modify Session logs.
 
 ## Current state and host baseline
 
-- Package version: `0.4.0` (`package.json`); runtime code exports no version.
+- Package version: `0.4.1` (`package.json`); runtime code exports no version.
 - DSH baseline: `engines.dsh` is `^0.3.0-rc.3` (DSH 0.3.x starting at `0.3.0-rc.3`); verified on `0.3.0-rc.3`. DSH `0.2.x` is no longer supported. The runtime code uses no `@deepseek-ai/dsh*` peer imports; the Node.js requirement follows the running DSH (`^24.22.3 || >=26.13.1` at `0.3.0-rc.3`).
 - Optional companion relation: it is the DSH-side companion of `cpa-plugins-custom-header`; either side works without the other. Installing this bundle keeps the id bare on the wire instead of only at the CPA rewrite point.
 - Published on npm with tag-triggered CI (`publish.yml`, trusted publishing / OIDC, provenance); no npm token in the repository or Actions secrets.
@@ -22,7 +22,7 @@ The plugin has no UI of its own. It does not change the stored, displayed or res
 
 - Rewrite applies to every LLM provider route except those listed in `exclude-providers`; only a leading matching prefix is removed, and an empty remainder keeps the original value. Prefix matching is case-insensitive; an empty list falls back to defaults.
 - Default prefixes `session-`, `session_`, `sess-`, `sess_` match the prefixes the CPA custom-header plugin recognizes.
-- The session id DSH stores, displays and resumes is unchanged; only the adapter-visible value is rewritten. The rewrite happens on adapter `prepareCall` dispatch so `llm/stream`, request logs, billing and session title still see the original request object.
+- The session id DSH stores, displays and resumes is unchanged; only the adapter-visible value is rewritten. The rewrite happens on the `prepareCall`-returned adapter stream in DSH `0.3` so the adapter's own `stream` method stays untouched and `llm/stream`, request logs, billing and session title still see the original request object.
 - `share-seeded-root` and `share-fork-lineage` are independent, both default `true`; only a literal `false` turns either off.
 - For a mapped fork, auxiliary calls with a `purpose` (for example `session-title`) use the fork's own id so they cannot pollute the lineage cache entry; the `llm-pi-ai/request-headers` waterfall tags title calls with `x-dsh-request-purpose: session-title` for the CPA companion.
 - A route in `exclude-providers` keeps its stored id for in-process request extensions. The official DeepSeek adapter uses the same id value for its `x-deepseek-harness-session-id` header and extensions; excluding that route keeps `dsh_session_log` and session-based features usable at the cost of not sharing its cache lineage.
@@ -30,9 +30,9 @@ The plugin has no UI of its own. It does not change the stored, displayed or res
 
 ### Data and safety
 
-- Only local plugin state is the fork-lineage graph JSON (`fork-lineage.json`), default `$DSH_HOME/storages/plain-session-id/fork-lineage.json`, directory `0700`/file `0600`, 2-space indent with trailing newline, atomic write. It stores immediate fork edges and never copies prompts, credentials or Session logs.
+- Only local plugin state is the fork-lineage graph JSON (`fork-lineage.json`), default `$DSH_HOME/state/plain-session-id/fork-lineage.json` through the Host's `dshPath('state', ...)` helper, directory `0700`/file `0600`, 2-space indent with trailing newline, atomic write. It stores immediate edges for forks whose header does not already record the source and never copies prompts, credentials or Session logs.
 - Never commit real `$DSH_HOME` state, credentials or profile files. Tests use `mkdtemp` isolated directories and do not touch real state.
-- The graph file is local state; deleting it while the process runs does not stop reuse until the next start or path change. Missing/disabled state only stops cache reuse; conversations still work.
+- The graph file is local state; deleting it while the process runs does not stop reuse until the next start or path change. Missing/disabled state only stops graph-backed cache reuse (header-encoded forks still resolve); conversations still work.
 
 ### Repository and documentation conventions
 
@@ -56,8 +56,8 @@ Project flows are split into the main flow (trunk), special cases (branches) and
 | Trigger | Steps relative to the main flow | Rejoin and verification |
 | --- | --- | --- |
 | `exclude-providers` route (for example official DeepSeek) | Skip the adapter rewrite on that route so its stored id stays visible to in-process request extensions; the route keeps its prefixed id on the wire | Return to the main request path; verify with `test/plain-session-id.test.mjs` exclusion cases |
-| Missing graph file, moved DSH home or disabled plugin | A running process keeps its in-memory graph until next start or path change; after start the graph is recreated on first fork; ordinary fork falls back to its own id without failing the fork | Return to the main flow; verify with `test/plain-session-id.test.mjs` graph persistence/cleanup cases |
-| Cold seeded subagent ancestor or cycle | The seeded walk answers through live sessions and stops at the last usable id; a cycle stops at the last visited id; ordinary forks still work without loading the source | Return to the main request path; verify with `test/plain-session-id.test.mjs` ancestor/cycle cases |
+| Missing graph file, moved DSH home or disabled plugin | A running process keeps its in-memory graph until next start or path change; header-encoded side/rewind forks still resolve from the session header; after start the graph is recreated on first ordinary fork; an unmapped ordinary fork falls back to its own id without failing the fork | Return to the main flow; verify with `test/plain-session-id.test.mjs` graph persistence/cleanup/header cases |
+| Cold seeded subagent ancestor or cycle | The seeded walk answers through live sessions, falls back to the child's own id when a required seeded ancestor is not live, and stops at the last visited id on a cycle; ordinary forks still work without loading the source | Return to the main request path; verify with `test/plain-session-id.test.mjs` ancestor/cycle cases |
 | Auxiliary call with `purpose` on a mapped fork | Use the fork's own id instead of the lineage id so title/auxiliary calls do not pollute the lineage cache entry; apply the same purpose tag for the CPA companion | Return to the main request path; verify with `test/plain-session-id.test.mjs` title-purpose cases |
 | Concurrent forks or re-applies sharing a graph file | Serialized per-path writes merge the file at write time; an older generation cannot commit a stale snapshot over a newer edge; cleanup only removes the exact wrapper it installed | Return to the main flow; verify with `test/plain-session-id.test.mjs` cleanup/HMR and merge cases |
 
