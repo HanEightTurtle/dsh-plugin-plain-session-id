@@ -1,31 +1,28 @@
 # Project documentation
 
-`docs/` records the current landed state of the plugin and knowledge that moves with the repository. It does not hold machine profile paths, credentials, temporary investigations or release history. Each constraint is written once at the level that owns it; lower levels link rather than repeat.
+`docs/` describes the plugin as it works now and the knowledge needed to maintain it. Give each constraint one owner; other levels link to it. If a page gets too large, split it into a directory with an index and update incoming links.
 
 | Level | Document | Records | Does not repeat |
 | --- | --- | --- | --- |
-| Project | [project.md](project.md) | Purpose, current version and host baseline, scope/non-goals, data and repository conventions, flows and issue-bucket review | Module fields, function-level flow |
-| Architecture | [architecture.md](architecture.md) | Plugin/DSH boundary, session-id rewrite pipeline, fork-lineage graph ownership, failure behavior | Single configuration field, source-line walkthrough |
-| Module | [modules/session-id.md](modules/session-id.md) · [modules/lineage-graph.md](modules/lineage-graph.md) | Provider-facing id rewrite, prefixes/exclusions, auxiliary calls; fork-lineage graph, cleanup and configuration | Constraints already stated above |
-| Code | [code/implementation.md](code/implementation.md) | Source map, invariants, test touchpoints | Restatement of upper-level rules |
+| Project | [project.md](project.md) · [User configuration](../README.md#configuration) | Purpose, baseline, scope, safety, work and release flow; public options and defaults | Implementation steps |
+| Architecture | [architecture.md](architecture.md) | Host boundary, component interaction, rewrite pipeline and failure policy | Field defaults, source walkthrough |
+| Module | [Session id](modules/session-id.md) · [Lineage graph](modules/lineage-graph.md) | Id selection and auxiliary calls; graph schema, permissions, persistence and fork lifecycle | Project and architecture rules |
+| Code | [implementation.md](code/implementation.md) | Symbols, implementation invariants, diagnostic codes and test coverage | Public options, storage contract or release process |
 
-Machine profile details, local deployment and cross-project maintenance stay in the ignored `AGENTS.md` and `.local/`. Session scripts and drafts go in the ignored `temp/<session ID or title>/`. The user-facing reference remains [README.md](../README.md).
+For local-only work and session material see [repository conventions](project.md#repository-and-documentation-conventions). Release history and user-facing examples belong in the [package README](../README.md).
 
 ## Topic index
 
 | Topic | Entry |
 | --- | --- |
 | Purpose, version baseline, scope, documentation rules | [project.md](project.md) |
-| Main flow, special cases, issue bucket and the two questions | [Flows and issue bucket](project.md#flows-and-issue-bucket) |
+| Main flow, special cases, unknown-scenario debugging and the two questions | [Flows and debugging](project.md#flows-and-debugging) |
 | Plugin boundary, rewrite pipeline, graph ownership | [architecture.md](architecture.md) |
-| Prefix stripping, provider rewrite, exclusions, auxiliary calls, fork/seeded lineage reuse | [modules/session-id.md](modules/session-id.md) |
-| Fork-lineage graph, persistence, cleanup, configuration table | [modules/lineage-graph.md](modules/lineage-graph.md) |
-| Source map, invariants and tests | [code/implementation.md](code/implementation.md) |
-| Full user configuration, install and development instructions | [README.md](../README.md) |
+| Repeated prefix stripping, provider rewrite, extension bridge, unified auxiliary and fork/seeded lineage reuse | [modules/session-id.md](modules/session-id.md) |
+| Fork-lineage graph, persistence and cleanup | [modules/lineage-graph.md](modules/lineage-graph.md) |
+| Diagnostic codes, regression coverage | [Diagnostic warnings](code/implementation.md#diagnostic-warnings) · [Tests and checks](code/implementation.md#tests-and-checks) |
+| Installation, defaults and examples | [Install](../README.md#install) · [Configuration](../README.md#configuration) |
 
 ## Documentation checks
 
-- Changing the host baseline, package metadata or publishing flow updates [project.md](project.md#current-state-and-host-baseline), [README.md](../README.md) and `package.json`.
-- Changing prefix/lineage resolution, exclusions or auxiliary-call behavior updates [modules/session-id.md](modules/session-id.md) and `test/plain-session-id.test.mjs`.
-- Changing graph shape, persistence or cleanup updates [modules/lineage-graph.md](modules/lineage-graph.md) and `test/plain-session-id.test.mjs`.
-- Verification is offline: `npm test` (`node --test test/*.mjs`); tests use `mkdtemp` and never touch real state.
+Check the owning page against the [manifest](../package.json), [implementation](../index.js) or [workflow](../.github/workflows/publish.yml) as appropriate. Follow the [main flow](project.md#main-flow) and the [verification changes](project.md#special-cases) that apply.

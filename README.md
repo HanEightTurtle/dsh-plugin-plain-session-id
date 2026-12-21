@@ -15,8 +15,10 @@ conversation** action, a programmatic `sessionController.fork`, a side
 conversation, and a fork a client plugin opens in a sidebar. The plugin has no
 UI of its own.
 
-The plugin applies to every LLM provider route except the ones listed in
-`exclude-providers`. It is the optional DSH-side companion
+The plugin applies to every LLM provider route. A bridge for the official
+DeepSeek extension registry keeps in-process request extensions looking up the
+stored session id while the wire carries the rewritten id. It is the optional
+DSH-side companion
 of [CLIProxyAPI Custom Header](https://github.com/HanEightTurtle/cpa-plugins-custom-header):
 that CPA plugin already strips the same prefixes and normalizes the result when
 it synthesizes Codex identity, so this bundle is not required for it to work.
@@ -26,7 +28,9 @@ and `prompt_cache_key`. Either side can be used without the other.
 
 ## Documentation
 
-Current state, architecture, module and code constraints are in [docs/README.md](docs/README.md); flow splitting, the issue bucket and the two questions are in [docs/project.md](docs/project.md#flows-and-issue-bucket). Local profile details and cross-project maintenance stay in the ignored `AGENTS.md` and `.local/`; session scripts and drafts go in the ignored `temp/<session ID or title>/`.
+See the [documentation index](docs/README.md) for the current architecture,
+module and code constraints. [Flows and debugging](docs/project.md#flows-and-debugging)
+covers the main flow, special cases, log-based diagnosis and the two questions.
 
 ## Install
 
@@ -65,34 +69,36 @@ the repository or in Actions secrets.
 ## Use
 
 Enable **Plain session id** in **Plugins**. It applies to every LLM provider
-route except the ones listed in `exclude-providers`; the next request in each
-session uses its bare id, or its lineage's id when `share-seeded-root` or
+route; the next request in each session uses its bare id, or its lineage's id
+when `share-seeded-root` or
 `share-fork-lineage` applies. No restart is needed, and
 disabling the bundle restores the prefixed value for later requests.
 
 ## What changes
 
-- The value the provider sees in session-affinity headers and in
-  `prompt_cache_key` loses its leading `session-` (configurable) prefix.
+- The plugin chooses the session or ancestor id first, then repeatedly strips
+  matching leading prefixes until none remains. An id without a prefix can
+  still change: a side conversation `child` of `parent` sends `parent` when
+  fork sharing applies.
 - The session id DSH stores, displays, and resumes is unchanged.
 - Changing the value starts a new prompt-cache key on the provider side for the
   session in flight, so that session's cache is rebuilt once. Later requests are
   stable again.
-- With `share-seeded-root` on (the default), a seeded subagent child sends its
-  lineage id, walking seeded parents and any recorded fork of those parents to
-  the final root; every other session keeps its own id.
+- With `share-seeded-root` on (the default), a seeded subagent child follows
+  its live parent chain. Ordinary calls can continue through fork parents when
+  fork sharing is also on.
 - With `share-fork-lineage` on (the default), every fork child sends the
   prefix-free id of its lineage. Header-encoded side/rewind forks read their
   source from the session header; ordinary forks record their immediate source
   and any live header-encoded intermediate fork ancestry in the local graph. No
   Session log is modified.
-- Auxiliary calls with a `purpose` (for example `session-title`) of a mapped
-  fork use the fork's own id, so they cannot pollute the lineage's cache entry.
-  An unmapped session keeps the legacy seeded-root behavior.
-- A `session-title` call carries `x-dsh-request-purpose: session-title`; the CPA
-  companion uses it to treat the title helper as an auxiliary call instead of a
-  full turn. That tag stays on the DSH-to-proxy hop: the CPA plugin strips it
-  before the upstream request.
+- Auxiliary calls with a `purpose` (for example `session-title`) resolve the
+  same lineage as ordinary calls, so every request path uses one rule.
+- A call with a declared `purpose` carries `x-dsh-request-purpose: <purpose>`;
+  the CPA companion uses it to classify auxiliary traffic instead of inspecting
+  prompt text. The tag is added on the pi-ai header waterfall and on the
+  DeepSeek extension bridge. It stays on the DSH-to-proxy hop: the CPA plugin
+  strips it before the upstream request.
 
 ## Reuse the parent's cache for seeded subagents
 
@@ -100,7 +106,7 @@ By default a seeded subagent child shares its lineage's provider key, so a
 soft-forked child reuses the parent's prompt-cache lineage instead of starting a
 new one even though its first request replays the parent's completed-turn prefix.
 The rewrite applies whenever the session header says `origin: 'subagent'` and
-`isSeeded: true`. A chain of seeded forks resolves to the topmost root; when the
+`isSeeded` is not `false`. A chain of seeded forks resolves to the topmost root; when the
 direct parent is not itself seeded, the parent's provider-facing id is the right
 lineage (including any recorded fork of that parent).
 Set `share-seeded-root: false` to stop seeded subagents from reusing a lineage
@@ -132,10 +138,10 @@ Caveats:
   their diverging suffixes compete for the same entry.
 - The CPA custom-header plugin synthesizes `thread_id` from this same value, so
   with the option on `thread_id` becomes the lineage id as well.
-- Every seeded ancestor in the chain must be loadable from the live session
-  store (`ctx.sessions.get`). If the child or a seeded ancestor is not loaded,
-  the child falls back to its own id; load or resume the parent first when a hit
-  matters.
+- The chain needs each likely-live header while walking. When an ancestor is not
+  loaded from the live session store (`ctx.sessions.get`), the walk stops at
+  the last known parent id from the previous live header or recorded graph edge
+  instead of discarding the whole lineage.
 
 ## Reuse the parent's cache for every fork
 
@@ -162,15 +168,19 @@ that parent is itself a recorded fork. The graph is a plugin-owned file, not a
 Session event.
 
 - Default path: `$DSH_HOME/state/plain-session-id/fork-lineage.json`, resolved
-  through the Host's `dshPath('state', ...)` helper.
+  through the Host's `dshPath` helper (the plugin only reproduces the `DSH_HOME`
+  / `~/.dsh` fallback when no Host helper is available).
 - Override with `fork-lineage-path` (absolute path recommended).
-- Memory is updated before the fork resolves; the write is a serialized,
-  atomic replace. A failed write only warns, and the fork still succeeds.
-- A missing graph, a disabled option, or a removed plugin falls back to the old
-  behavior. There is no cold start: the in-memory graph answers the next request.
+- Memory is updated before the fork resolves; persistence starts in the
+  background. Writes are serialized within one apply and replace the file with a
+  temporary file plus rename. A failed write leaves the previous file intact
+  and does not fail the fork.
+- Missing files and unloaded sessions are normal. Unexpected read or write
+  errors can produce one `plain-session-id: <code>` warning per apply without
+  session ids, paths or request content.
 - The plugin assumes one active Host per DSH home for this graph. Multiple Hosts
-  would each hold their own in-memory copy; v0.3 does not add cross-process
-  merging or file watching.
+  have separate in-memory copies; merging the file before a write is not a
+  cross-process lock or a file watcher.
 
 A cache hit still requires the usual conditions: the same model, reasoning
 effort, tool set, system prompt, workspace, and upstream account, plus a live
@@ -188,15 +198,15 @@ Caveats:
 - The CPA custom-header plugin synthesizes `thread_id` from the same value, so
   forked turns can appear in the main conversation's provider thread. This is
   the price of sharing the cache key.
-- If the graph file is missing when DSH starts, moved to another DSH home, or
-  the plugin is disabled, an ordinary fork falls back to its own id. A running
-  process keeps its in-memory graph, so deleting the file alone does not stop
-  reuse until the next start or path change. Cache reuse stops; the conversation
-  still works.
+- Without a recorded edge at startup, an ordinary fork whose header omits the
+  source uses its own id. A running process keeps its in-memory graph, so
+  deleting the file alone does not stop reuse and a later fork can recreate it.
+  Turning off fork sharing disables both graph and header fork resolution,
+  not seeded subagent sharing.
 - A fork whose source is a cold seeded subagent can resolve only to the
-  subagent's own id when its seeded ancestors are not live. Ordinary forks of a
-  normal session are unaffected because the graph answers without loading the
-  source.
+  subagent's own id when its header is not live and no graph edge records its
+  ancestry. Ordinary forks of a normal session are unaffected because the graph
+  answers without loading intermediate sources.
 - An ordinary fork captures intermediate header-encoded ancestry only while
   those ancestors are live when the fork runs. If the source is already cold
   and its session header is not loaded, that parent link stays unknown until
@@ -225,42 +235,43 @@ overwrite it; merge the old `edges` into the new file's `edges` by hand instead.
 
 ## Configuration
 
+Defaults (the graph path is resolved by the Host unless overridden):
+
 ```yaml
 prefixes: [session-, session_, sess-, sess_]
 share-seeded-root: true
 share-fork-lineage: true
-# fork-lineage-path: /absolute/path/to/fork-lineage.json
-# exclude-providers: [deepseek]
+# fork-lineage-path: $DSH_HOME/state/plain-session-id/fork-lineage.json
 ```
 
-Only a prefix that matches the start of the value is removed, and an empty
-remainder keeps the original value. The list is case-insensitive; an empty list
-falls back to the defaults. The default list matches the prefixes the CPA
-custom-header plugin recognizes.
+Use an absolute path for a `fork-lineage-path` override, not a literal
+`$DSH_HOME` placeholder. Prefixes may be a YAML list or a comma-separated
+string; entries are trimmed and compared ignoring case in list order. Matching
+prefixes are removed repeatedly as long as a non-empty remainder remains
+(`session-sess-abc` becomes `abc`). An empty list restores the defaults
+recognized by the CPA companion.
 
-`exclude-providers` lists provider route ids that keep their stored session id;
-every other route is rewritten. Use it for a provider whose in-process request
-extensions look the session up by `sessionId`:
+Routes are not excluded. The automatic DeepSeek extension bridge keeps
+in-process request extensions (`dsh_session_log`, package inventory and
+header providers) resolving the stored session id, so the official DeepSeek
+route keeps those features without giving up cache-lineage reuse.
 
-- The official DeepSeek adapter uses the same value for its
-  `x-deepseek-harness-session-id` header and for `deepseekLlmApiExtensions`.
-  While this bundle rewrites it, `dsh-session-log-deepseek` cannot load the
-  Session, so `dsh_session_log` is omitted, and
-  `dsh-plugin-package-inventory-deepseek` loses the Session's preset modules.
-- Add that route (the id in your DSH model configuration, often `deepseek`) to
-  keep those features; the route then keeps its prefixed id on the wire.
-
-`share-seeded-root` defaults to `true`; a literal `false` stops seeded
-subagents from reusing a lineage id (a fork recorded by `share-fork-lineage`
-may still reuse its lineage). See
-[Reuse the parent's cache for seeded subagents](#reuse-the-parents-cache-for-seeded-subagents).
-
-`share-fork-lineage` defaults to `true` and is independent of
-`share-seeded-root`: turning seeded-root off does not turn fork lineage off, and
-vice versa. Set both to `false` to keep every session on its own provider id.
-See [Reuse the parent's cache for every fork](#reuse-the-parents-cache-for-every-fork).
+Sharing for [seeded subagents](#reuse-the-parents-cache-for-seeded-subagents)
+and [conversation forks](#reuse-the-parents-cache-for-every-fork) is independent.
+`false`, `0`, `off` and `no` (case-insensitive strings or the matching numbers)
+disable either option; an absent key or any other value keeps the default on.
+Set both to `false` to strip prefixes without sharing ids.
 
 ## Development
+
+The `0.4.3` release consolidates request paths: `prepareCall`
+prepared objects keep their prototype and all fields, every declared purpose
+shares the same lineage resolution, prefixes strip repeatedly, and the
+DeepSeek extension bridge replaces the former `exclude-providers` opt-out.
+Lineage walking includes seeded subagents, side/rewind and historical ordinary
+fork headers, graph edges, cold known parents and cycles; persistence no longer
+falls back to a non-atomic direct overwrite, and wrapper ownership uses one
+simple restore helper without generation tokens.
 
 The `0.4.2` release keeps the prepared call's `model` metadata for class-based
 adapters, preserves another plugin's adapter wrapper on cleanup while making the
@@ -282,8 +293,7 @@ and `0.3.x`. It has no runtime changes over `0.3.4`.
 The `0.3.4` release declares `engines.dsh` `>=0.2.2-rc.5 <0.4.0`, covering DSH
 `0.2.2-rc.5` and `0.3.0-rc.3` while keeping `0.3.x` prereleases eligible. It is
 a transitional release that keeps DSH `0.2.x` support; later releases require
-DSH `0.3.x`. It has no runtime changes over `0.3.3`, so a local linked profile
-picks it up after a DSH restart.
+DSH `0.3.x`. It has no runtime changes over `0.3.3`.
 
 The `0.3.3` release is the first one published by CI through npm's trusted
 publisher, with a signed provenance attestation; it has no runtime changes over
@@ -293,8 +303,7 @@ The `0.3.2` release fixes fork-lineage cleanup under Cordis's traceable service
 proxies, alternates the fork and seeded lineage walk, keeps the graph across
 re-applies, and adds `exclude-providers` for providers whose request extensions
 need the stored session id. It also makes each request rewrite the id once and
-narrows the atomic-write fallback. It is tested in a linked profile; restart DSH
-after module changes so the new JavaScript generation loads.
+narrows the atomic-write fallback.
 
 ```sh
 node --test test/*.mjs
@@ -309,48 +318,16 @@ schedule an automatic session-title request; to verify that path, explicitly
 refresh the child's title (for example `ctx.sessionTitle.refresh(session)`) or
 switch the profile to the `all-prompts` title provider
 (`@deepseek-ai/dsh-session-title-all-prompts-llm`), then confirm the title
-request carries the child's own id. The native branch action is the same
+request carries the child's lineage id and the purpose tag. The native branch action is the same
 `sessionController.fork` path a future sidebar UI would use; no sidebar plugin
 is needed to exercise the cache lineage.
 
 ## Implementation
 
-The plugin wraps each registered adapter's `prepareCall` dispatch and rewrites
-`sessionId` only for the adapter's prepared stream. In DSH `0.3`, every model
-call is dispatched through `prepareCall` and its returned
-`PreparedAdapterCall.stream`, so the adapter's own `stream` method stays
-untouched; new adapters are picked up from `llm/adapters-updated`. The
-prepared-call wrapper explicitly keeps the interface's `model` field, so a
-class instance exposing it through a prototype getter keeps its metadata, and
-the cleanup compares the adapter's own `prepareCall` descriptor with the
-wrapper it installed: a foreign wrapper is kept and the old wrapper becomes
-inert instead of being overwritten. The
-`llm/stream` waterfall, request logs, billing, and session title keep seeing the
-original request object. A route in `exclude-providers` keeps its stored id.
-The `llm-pi-ai/request-headers` waterfall adds the `x-dsh-request-purpose:
-session-title` tag to title calls, so the CPA companion can classify them without
-reading prompt text.
-
-When `share-fork-lineage` is on, the plugin optionally injects
-`sessionController` and wraps its `fork` method with a Symbol-marked wrapper. The
-wrapper records an ordinary fork's direct source plus any live header-encoded
-ancestry of that source in memory and awaits a serialized atomic write before
-resolving; a rejected fork records nothing, and a child whose header already
-records its source skips the write. Cleanup
-compares the controller's own `fork` descriptor with the wrapper it installed,
-because a Cordis traceable proxy returns a fresh method proxy on every read.
-Re-applies share one in-memory graph per file and merge the file at write time,
-so an older generation cannot commit a stale snapshot over a newer edge. A
-generation token makes older cleanups inert so HMR cannot restore the original
-method over a newer wrapper. A missing `sessionController` (for example in a
-headless profile) skips the hook without disabling the adapter rewrite.
-
-When `share-seeded-root` is on, the rewrite walks the recorded fork graph,
-header-encoded fork parents, and seeded `header.parentSession` through
-`ctx.sessions.get`, alternating the kinds until none moves; when the direct
-parent is not seeded its own id is used, when a seeded ancestor is not live the
-seeded walk falls back to the child's own id, and a cycle stops at the last visited id. With
-`share-fork-lineage` off, only the seeded walk runs. Auxiliary calls with a
-purpose use the fork's own id for a mapped fork and keep the seeded-root behavior
-otherwise. Wrappers are retargeted when the prefix list or an option changes and
-removed when the bundle is disabled.
+The plugin's internal design is documented at its owning level: see the
+[architecture](docs/architecture.md) for the rewrite pipeline and failure
+behavior, the [session-id](docs/modules/session-id.md) and
+[lineage-graph](docs/modules/lineage-graph.md) modules for resolution rules and
+fork lifecycle, and [code-level constraints](docs/code/implementation.md) for
+symbols, invariants and diagnostic codes. The
+[documentation index](docs/README.md) maps the remaining topics.
